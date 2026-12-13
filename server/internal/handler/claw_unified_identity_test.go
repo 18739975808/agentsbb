@@ -7,7 +7,11 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -97,6 +101,60 @@ func TestUnifiedNonceSeenReplay(t *testing.T) {
 	}
 	if !unifiedNonceSeen(key, now.Add(time.Minute), now) {
 		t.Fatal("second use must be replay")
+	}
+}
+
+// ---- 简化授权码流：Basic 兑换 userId -------------------------------------
+
+func TestExchangeUnihubUserID(t *testing.T) {
+	var gotAuth, gotBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		raw, _ := io.ReadAll(r.Body)
+		gotBody = string(raw)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"userId":"3f9a1c02-5678-4def-8abc-112233445566"}`))
+	}))
+	defer srv.Close()
+
+	userID, err := exchangeUnihubUserID("app-uuid", "secret", srv.URL, "somecode", "https://113.249.120.24")
+	if err != nil {
+		t.Fatalf("exchange failed: %v", err)
+	}
+	if userID != "3f9a1c02-5678-4def-8abc-112233445566" {
+		t.Fatalf("unexpected userId %q", userID)
+	}
+	cred, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(gotAuth, "Basic "))
+	if err != nil {
+		t.Fatalf("bad basic auth header %q: %v", gotAuth, err)
+	}
+	if string(cred) != "app-uuid:secret" {
+		t.Fatalf("basic credential mismatch: %q", string(cred))
+	}
+	var body struct {
+		Code        string `json:"code"`
+		RedirectUri string `json:"redirectUri"`
+	}
+	if err := json.Unmarshal([]byte(gotBody), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.Code != "somecode" || body.RedirectUri != "https://113.249.120.24" {
+		t.Fatalf("body mismatch: %+v", body)
+	}
+
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer bad.Close()
+	if _, err := exchangeUnihubUserID("a", "b", bad.URL, "c", "d"); err == nil {
+		t.Fatal("503 must fail")
+	}
+	empty := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer empty.Close()
+	if _, err := exchangeUnihubUserID("a", "b", empty.URL, "c", "d"); err == nil {
+		t.Fatal("missing userId must fail")
 	}
 }
 

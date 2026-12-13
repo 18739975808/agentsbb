@@ -22,6 +22,7 @@
 package handler
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/rsa"
@@ -80,6 +81,18 @@ func unifiedSecret(primaryEnv, domain string) []byte {
 
 func benmaAssertSecret() []byte { return unifiedSecret("BENMA_ASSERT_SECRET", "benma-assert") }
 func unihubStateSecret() []byte { return unifiedSecret("UNIHUB_OIDC_STATE_SECRET", "unihub-state") }
+
+// unihubExchangeURL 与凭据走环境变量（UNIHUB_APP_ID / UNIHUB_CLIENT_SECRET /
+// UNIHUB_EXCHANGE_URL）。clientSecret 仅在服务端用于 HTTP Basic 兑换，严禁下发前端。
+func unihubExchangeConfig() (appID, clientSecret, exchangeURL string) {
+	appID = strings.TrimSpace(os.Getenv("UNIHUB_APP_ID"))
+	clientSecret = strings.TrimSpace(os.Getenv("UNIHUB_CLIENT_SECRET"))
+	exchangeURL = strings.TrimSpace(os.Getenv("UNIHUB_EXCHANGE_URL"))
+	if exchangeURL == "" && appID != "" && clientSecret != "" {
+		exchangeURL = "https://unihub.quukk.com/api/apps/login/exchange"
+	}
+	return appID, clientSecret, exchangeURL
+}
 
 // ---- nonce 防重放 ---------------------------------------------------------
 // 进程内表即可：单实例部署，exp 窗口 ≤ 10 分钟，重启后旧断言/state 也已过期。
@@ -305,6 +318,47 @@ func unifiedPKCEChallenge(verifier string) string {
 	return base64.RawURLEncoding.EncodeToString(sum[:])
 }
 
+// exchangeUnihubUserID 调 unihub 的 HTTP Basic 兑换接口：一次性授权码（2 分钟
+// 有效）换稳定 userId。授权码是身份凭据，失败时不回传响应体细节，避免泄露。
+func exchangeUnihubUserID(appID, clientSecret, exchangeURL, code, redirectURI string) (string, error) {
+	body := struct {
+		Code        string `json:"code"`
+		RedirectUri string `json:"redirectUri"`
+	}{Code: code, RedirectUri: redirectURI}
+	buf, err := json.Marshal(body)
+	if err != nil {
+		return "", err
+	}
+	req, err := http.NewRequest(http.MethodPost, exchangeURL, bytes.NewReader(buf))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.SetBasicAuth(appID, clientSecret)
+	resp, err := oidcHTTPClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("unihub exchange status %d", resp.StatusCode)
+	}
+	var out struct {
+		UserID string `json:"userId"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(out.UserID) == "" {
+		return "", errors.New("unihub exchange response missing userId")
+	}
+	return out.UserID, nil
+}
+
 // unifiedStateClaims 是 OIDC state 的载荷：一次性 nonce + 过期时间，整体 HMAC 签名。
 type unifiedStateClaims struct {
 	Nonce string `json:"n"`
@@ -349,6 +403,12 @@ func unifiedVerifyState(secret []byte, token string, now time.Time) (unifiedStat
 // ClawUnihubOIDCStart GET /auth/unihub/start —— 生成 state + PKCE verifier，
 // verifier 放 HttpOnly cookie，302 到 unihub authorize。
 func (h *Handler) ClawUnihubOIDCStart(w http.ResponseWriter, r *http.Request) {
+	// 简化授权码流（unihub /login + Basic 兑换）已配置时优先走它；否则落到
+	// 标准 OIDC。两者回调同路径 /api/auth/unihub/callback，code 处理互斥。
+	if appID, clientSecret, exchangeURL := unihubExchangeConfig(); appID != "" && clientSecret != "" {
+		h.clawUnihubSimpleStart(w, r, exchangeURL)
+		return
+	}
 	cfg, err := loadUnihubOIDCConfig()
 	if err != nil {
 		slog.Warn("unified identity: oidc start config", "error", err)
@@ -397,12 +457,51 @@ func (h *Handler) ClawUnihubOIDCStart(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, cfg.AuthorizeURL+sep+q.Encode(), http.StatusFound)
 }
 
+// ==========================================================================
+// 简化授权码流：unihub /login 302 → 回调 code → HTTP Basic 兑换 userId。
+// 回调地址用站点域名（agentsbb.quukk.com）：裸 IP 443 无公网入站（域名走
+// 47.108.85.222 的 CLB 按 SNI 分流），IP 直连 TLS 会被运营商/NAT 掐断。
+// ==========================================================================
+
+// clawUnihubSimpleStart 生成 HMAC state（302 一次性）并跳转 unihub /login。
+// redirect_uri 必须与 unihub 应用登记白名单逐字一致。
+func (h *Handler) clawUnihubSimpleStart(w http.ResponseWriter, r *http.Request, exchangeURL string) {
+	redirectURI := strings.TrimSpace(os.Getenv("UNIHUB_OIDC_REDIRECT_URI"))
+	if redirectURI == "" {
+		slog.Warn("unified identity: simple flow missing redirect uri")
+		unifiedLoginFail(w, r, "oidc_not_configured")
+		return
+	}
+	nonce, err := unifiedRandomURLSafe(16)
+	if err != nil {
+		unifiedLoginFail(w, r, "oidc_start_failed")
+		return
+	}
+	state, err := unifiedSignState(unihubStateSecret(), unifiedStateClaims{
+		Nonce: nonce,
+		Exp:   time.Now().Add(10 * time.Minute).Unix(),
+	})
+	if err != nil {
+		unifiedLoginFail(w, r, "oidc_start_failed")
+		return
+	}
+	loginURL := strings.TrimRight(strings.TrimSpace(os.Getenv("UNIHUB_LOGIN_URL")), "/")
+	if loginURL == "" {
+		loginURL = "https://unihub.quukk.com/login"
+	}
+	q := url.Values{}
+	q.Set("app_id", strings.TrimSpace(os.Getenv("UNIHUB_APP_ID")))
+	q.Set("redirect_uri", redirectURI)
+	q.Set("state", state)
+	http.Redirect(w, r, loginURL+"?"+q.Encode(), http.StatusFound)
+}
+
 // unihubIDClaims 从 id_token 取身份字段；内嵌 JWT 标准注册声明用于核 exp/iss/aud。
 type unihubIDClaims struct {
-	Sub            string `json:"sub"`
-	Email          string `json:"email"`
-	Name           string `json:"name"`
-	PreferredName  string `json:"preferred_username"`
+	Sub           string `json:"sub"`
+	Email         string `json:"email"`
+	Name          string `json:"name"`
+	PreferredName string `json:"preferred_username"`
 	jwt.RegisteredClaims
 }
 
@@ -540,6 +639,17 @@ func (h *Handler) ClawUnihubOIDCCallback(w http.ResponseWriter, r *http.Request)
 	}
 	if unifiedNonceSeen("state:"+sc.Nonce, time.Unix(sc.Exp, 0), time.Now()) {
 		unifiedLoginFail(w, r, "oidc_replayed_state")
+		return
+	}
+	// 简化流：配置了 Basic 兑换凭据时走它，无需 PKCE cookie / id_token。
+	if appID, clientSecret, exchangeURL := unihubExchangeConfig(); appID != "" && clientSecret != "" {
+		userID, err := exchangeUnihubUserID(appID, clientSecret, exchangeURL, code, strings.TrimSpace(os.Getenv("UNIHUB_OIDC_REDIRECT_URI")))
+		if err != nil {
+			slog.Warn("unified identity: unihub code exchange", "error", err)
+			unifiedLoginFail(w, r, "oidc_token_failed")
+			return
+		}
+		h.unifiedLoginRedirect(w, r, userID, "", "")
 		return
 	}
 	cookie, err := r.Cookie("unihub_oidc_pkce")
