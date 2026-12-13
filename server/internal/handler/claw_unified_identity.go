@@ -470,6 +470,200 @@ func unihubDeviceUserID(accessToken string) (string, error) {
 	return out.User.ID, nil
 }
 
+// unihubDevicePost 调 unihub Device API 的 POST 接口，回传原始 JSON 与状态码。
+// 注册流（code/send → code/verify）的 verificationId 是平台侧的会话句柄，
+// 服务端只透传不解析，敏感信息（jar/flow）全部留在 unihub 侧。
+func unihubDevicePost(path string, payload map[string]interface{}) (int, []byte, error) {
+	buf, err := json.Marshal(payload)
+	if err != nil {
+		return 0, nil, err
+	}
+	req, err := http.NewRequest(http.MethodPost, unihubDeviceBase()+path, bytes.NewReader(buf))
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := oidcHTTPClient.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	return resp.StatusCode, raw, err
+}
+
+// clawRawJSON 把 unihub 的原始 JSON 原样透传给前端（Data 字段承载其结构），
+// envelope 外壳与其它 /api/* 一致。error 键提到 message（前端按 message 判错）。
+func clawRawJSON(w http.ResponseWriter, status int, raw []byte) {
+	var data interface{}
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &data)
+	}
+	message := ""
+	if m, ok := data.(map[string]interface{}); ok {
+		if e, ok := m["error"].(string); ok {
+			message = e
+			delete(m, "error")
+		}
+	}
+	if message == "" && status != http.StatusOK {
+		message = "request_failed"
+	}
+	clawJSON(w, status, status, message, data)
+}
+
+// ClawUnifiedRegisterStart POST /api/auth/unified/register/send
+// body {identifierType: "email"|"phone", identifier}。注册验证码发送。
+func (h *Handler) ClawUnifiedRegisterSend(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		IdentifierType string `json:"identifierType"`
+		Identifier     string `json:"identifier"`
+		ReferralCode   string `json:"referralCode"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
+		clawJSON(w, 400, 400, "请求参数错误", nil)
+		return
+	}
+	identifierType := strings.TrimSpace(req.IdentifierType)
+	identifier := strings.TrimSpace(req.Identifier)
+	if (identifierType != "email" && identifierType != "phone") || identifier == "" {
+		clawJSON(w, 400, 400, "请填写正确的邮箱或手机号", nil)
+		return
+	}
+	appID, _, _ := unihubExchangeConfig()
+	if appID == "" {
+		clawJSON(w, 503, 503, "统一登录未配置", nil)
+		return
+	}
+	payload := map[string]interface{}{
+		"appId": appID, "intent": "register", "identifierType": identifierType, "identifier": identifier,
+	}
+	if rc := strings.TrimSpace(req.ReferralCode); rc != "" {
+		payload["referralCode"] = rc
+	}
+	status, raw, err := unihubDevicePost("/api/device/native/code/send", payload)
+	if err != nil {
+		slog.Warn("unified register: code send", "error", err)
+		clawJSON(w, 502, 502, "验证码发送失败，请稍后重试", nil)
+		return
+	}
+	// 透传 unihub 的响应（verificationId / requirePassword / resendAfter）与错误。
+	clawRawJSON(w, status, raw)
+}
+
+// ClawUnifiedRegisterResend POST /api/auth/unified/register/resend
+func (h *Handler) ClawUnifiedRegisterResend(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		VerificationID string `json:"verificationId"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
+		clawJSON(w, 400, 400, "请求参数错误", nil)
+		return
+	}
+	if strings.TrimSpace(req.VerificationID) == "" {
+		clawJSON(w, 400, 400, "请求参数错误", nil)
+		return
+	}
+	appID, _, _ := unihubExchangeConfig()
+	if appID == "" {
+		clawJSON(w, 503, 503, "统一登录未配置", nil)
+		return
+	}
+	status, raw, err := unihubDevicePost("/api/device/native/code/resend", map[string]interface{}{
+		"appId": appID, "verificationId": req.VerificationID,
+	})
+	if err != nil {
+		slog.Warn("unified register: code resend", "error", err)
+		clawJSON(w, 502, 502, "验证码重发失败，请稍后重试", nil)
+		return
+	}
+	clawRawJSON(w, status, raw)
+}
+
+// ClawUnifiedRegisterVerify POST /api/auth/unified/register/verify
+// body {verificationId, code, password}。验证通过即注册完成并直接登录：
+// unihub 侧返回 issued accessToken，我们换取 userId 建号/取号 + 签融云 token，
+// 返回标准 LoginResult（与登录接口同形状），用户注册完直接进站。
+func (h *Handler) ClawUnifiedRegisterVerify(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		VerificationID string `json:"verificationId"`
+		Code           string `json:"code"`
+		Password       string `json:"password"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
+		clawJSON(w, 400, 400, "请求参数错误", nil)
+		return
+	}
+	if strings.TrimSpace(req.VerificationID) == "" || strings.TrimSpace(req.Code) == "" || req.Password == "" {
+		clawJSON(w, 400, 400, "请填写验证码和密码", nil)
+		return
+	}
+	appID, _, _ := unihubExchangeConfig()
+	if appID == "" {
+		clawJSON(w, 503, 503, "统一登录未配置", nil)
+		return
+	}
+	status, raw, err := unihubDevicePost("/api/device/native/code/verify", map[string]interface{}{
+		"appId": appID, "verificationId": req.VerificationID, "code": req.Code, "password": req.Password,
+	})
+	if err != nil {
+		slog.Warn("unified register: verify", "error", err)
+		clawJSON(w, 502, 502, "注册失败，请稍后重试", nil)
+		return
+	}
+	if status != http.StatusOK {
+		// 验证码错误/密码不合策略等：透传 unihub 的错误码与字段（如 password_issues）。
+		clawRawJSON(w, status, raw)
+		return
+	}
+	var issued struct {
+		Status      string `json:"status"`
+		AccessToken string `json:"accessToken"`
+	}
+	if err := json.Unmarshal(raw, &issued); err != nil || issued.Status != "issued" || issued.AccessToken == "" {
+		slog.Warn("unified register: unexpected verify response", "status", issued.Status)
+		clawJSON(w, 502, 502, "注册失败，请稍后重试", nil)
+		return
+	}
+	unihubUserID, err := unihubDeviceUserID(issued.AccessToken)
+	if err != nil {
+		slog.Warn("unified register: session lookup", "error", err)
+		clawJSON(w, 502, 502, "注册失败，请稍后重试", nil)
+		return
+	}
+	ctx := r.Context()
+	user, err := h.clawAppEnsureUser(ctx, unifiedAppID, unihubUserID, "", "")
+	if err != nil {
+		slog.Error("unified register: ensure user", "unihubUserID", unihubUserID, "error", err)
+		clawJSON(w, 500, 500, "注册失败，请稍后重试", nil)
+		return
+	}
+	if user.Status != "active" {
+		clawJSON(w, 403, 403, "账户已被禁用", nil)
+		return
+	}
+	token, minted := clawResolveLoginToken(user.RCToken, func() (string, error) {
+		if rc := h.clawRong(ctx); rc != nil {
+			return rc.getUserToken(ctx, user.UserID, clawRongDisplayName(user.Nickname, user.Username), user.PortraitURI)
+		}
+		return "", errors.New("rongcloud 未配置")
+	})
+	if minted {
+		_, _ = h.DB.Exec(ctx, "UPDATE claw_im_users SET rongcloud_token=$1 WHERE user_id=$2", token, user.UserID)
+	}
+	if token == "" {
+		clawJSON(w, 500, 500, "注册成功，但获取IM Token失败", nil)
+		return
+	}
+	clawJSON(w, 200, 200, "注册成功", map[string]interface{}{
+		"username":    user.Username,
+		"nickname":    user.Nickname,
+		"portraitUri": user.PortraitURI,
+		"token":       token,
+		"userId":      user.UserID,
+	})
+}
+
 func isAllDigits(s string) bool {
 	for _, r := range s {
 		if r < '0' || r > '9' {
