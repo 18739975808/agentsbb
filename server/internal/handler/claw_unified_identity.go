@@ -359,6 +359,126 @@ func exchangeUnihubUserID(appID, clientSecret, exchangeURL, code, redirectURI st
 	return out.UserID, nil
 }
 
+// ---- Device API：账密/验证码登录（server-to-server 代理 unihub 认证） -----
+
+// unihubDeviceBase 是 unihub Device API 根地址，默认同域；可 env 覆盖便于联调。
+func unihubDeviceBase() string {
+	if v := strings.TrimSpace(os.Getenv("UNIHUB_DEVICE_BASE")); v != "" {
+		return strings.TrimRight(v, "/")
+	}
+	return "https://unihub.quukk.com"
+}
+
+// unihubDeviceLogin 用账密调 unihub 原生设备登录，成功返回 unihub userId。
+// 服务端只透传认证结果，不落任何 unihub 凭据。
+func unihubDeviceLogin(appID, identifier, password string) (string, error) {
+	identifierType := "username"
+	if strings.Contains(identifier, "@") {
+		identifierType = "email"
+	} else if len(identifier) >= 11 && strings.HasPrefix(identifier, "1") && isAllDigits(identifier) {
+		identifierType = "phone"
+	}
+	body := struct {
+		AppID          string `json:"appId"`
+		IdentifierType string `json:"identifierType"`
+		Identifier     string `json:"identifier"`
+		Password       string `json:"password"`
+	}{AppID: appID, IdentifierType: identifierType, Identifier: identifier, Password: password}
+	buf, err := json.Marshal(body)
+	if err != nil {
+		return "", err
+	}
+	req, err := http.NewRequest(http.MethodPost, unihubDeviceBase()+"/api/device/native/login", bytes.NewReader(buf))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := oidcHTTPClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("unihub device login status %d", resp.StatusCode)
+	}
+	var out struct {
+		Status string `json:"status"`
+		User   *struct {
+			ID string `json:"id"`
+		} `json:"user"`
+		Accounts []struct {
+			ID string `json:"id"`
+		} `json:"accounts"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return "", err
+	}
+	// issued 路径不带 user 字段（sessionResponse 只回 status/accessToken），
+	// userId 要拿 accessToken 再查 /api/device/session。
+	if out.Status == "issued" {
+		var token struct {
+			AccessToken string `json:"accessToken"`
+		}
+		if err := json.Unmarshal(raw, &token); err != nil || token.AccessToken == "" {
+			return "", errors.New("unihub device login missing accessToken")
+		}
+		return unihubDeviceUserID(token.AccessToken)
+	}
+	if out.Status == "account_required" {
+		if len(out.Accounts) == 1 && out.User != nil && out.User.ID != "" {
+			return out.User.ID, nil
+		}
+		return "", errors.New("unihub account_required")
+	}
+	return "", fmt.Errorf("unihub device login status %s", out.Status)
+}
+
+// unihubDeviceUserID 用设备 Bearer 查当前 unihub userId。
+func unihubDeviceUserID(accessToken string) (string, error) {
+	req, err := http.NewRequest(http.MethodGet, unihubDeviceBase()+"/api/device/session", nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+	resp, err := oidcHTTPClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("unihub device session status %d", resp.StatusCode)
+	}
+	var out struct {
+		User struct {
+			ID string `json:"id"`
+		} `json:"user"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return "", err
+	}
+	if out.User.ID == "" {
+		return "", errors.New("unihub device session missing user id")
+	}
+	return out.User.ID, nil
+}
+
+func isAllDigits(s string) bool {
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // unifiedStateClaims 是 OIDC state 的载荷：一次性 nonce + 过期时间，整体 HMAC 签名。
 type unifiedStateClaims struct {
 	Nonce string `json:"n"`
@@ -682,4 +802,75 @@ func (h *Handler) ClawUnihubOIDCCallback(w http.ResponseWriter, r *http.Request)
 		name = claims.Email
 	}
 	h.unifiedLoginRedirect(w, r, claims.Sub, name, claims.Email)
+}
+
+// ==========================================================================
+// 统一身份账密登录：认证在 unihub 完成，本地只做账号映射与权限
+// ==========================================================================
+
+// ClawUnifiedLogin POST /api/auth/unified/login
+// body {identifier, password} —— 前端登录框的账密原样转发。认证在 unihub
+// （Device API）完成，本地按 unihub userId 幂等建号/取号后签发融云 token，
+// 返回与 /api/login 完全相同的 LoginResult 形状，前端零改动接入。
+// 注意：账号归属 app_id=unihub（与 OIDC/断言登录同一空间），密码不落本地库
+// （claw_im_users 里是随机占位哈希），改密码走 unihub 找回密码页。
+func (h *Handler) ClawUnifiedLogin(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Identifier string `json:"identifier"`
+		Password   string `json:"password"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
+		clawJSON(w, 400, 400, "请求参数错误", nil)
+		return
+	}
+	identifier := strings.TrimSpace(req.Identifier)
+	if identifier == "" || req.Password == "" {
+		clawJSON(w, 400, 400, "账号和密码不能为空", nil)
+		return
+	}
+	appID, _, _ := unihubExchangeConfig()
+	if appID == "" {
+		clawJSON(w, 503, 503, "统一登录未配置", nil)
+		return
+	}
+	unihubUserID, err := unihubDeviceLogin(appID, identifier, req.Password)
+	if err != nil {
+		// 认证失败统一报「账号或密码错误」，不区分 unihub 侧的具体原因，
+		// 避免向调用方泄露平台内部状态。
+		slog.Warn("unified login: unihub auth failed", "identifier", identifier, "error", err)
+		clawJSON(w, 401, 401, "账号或密码错误", nil)
+		return
+	}
+	ctx := r.Context()
+	user, err := h.clawAppEnsureUser(ctx, unifiedAppID, unihubUserID, "", "")
+	if err != nil {
+		slog.Error("unified login: ensure user", "unihubUserID", unihubUserID, "error", err)
+		clawJSON(w, 500, 500, "登录失败，请稍后重试", nil)
+		return
+	}
+	if user.Status != "active" {
+		clawJSON(w, 403, 403, "账户已被禁用", nil)
+		return
+	}
+	// 与 /api/login 同口径：复用库内融云 token（多端共享登录态），缺失才 mint。
+	token, minted := clawResolveLoginToken(user.RCToken, func() (string, error) {
+		if rc := h.clawRong(ctx); rc != nil {
+			return rc.getUserToken(ctx, user.UserID, clawRongDisplayName(user.Nickname, user.Username), user.PortraitURI)
+		}
+		return "", errors.New("rongcloud 未配置")
+	})
+	if minted {
+		_, _ = h.DB.Exec(ctx, "UPDATE claw_im_users SET rongcloud_token=$1 WHERE user_id=$2", token, user.UserID)
+	}
+	if token == "" {
+		clawJSON(w, 500, 500, "登录成功，但获取IM Token失败", nil)
+		return
+	}
+	clawJSON(w, 200, 200, "登录成功", map[string]interface{}{
+		"username":    user.Username,
+		"nickname":    user.Nickname,
+		"portraitUri": user.PortraitURI,
+		"token":       token,
+		"userId":      user.UserID,
+	})
 }

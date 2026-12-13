@@ -1741,6 +1741,8 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 	r.Get("/api/auth/benma/assert", h.ClawBenmaAssertLogin)
 	r.Get("/api/auth/unihub/start", h.ClawUnihubOIDCStart)
 	r.Get("/api/auth/unihub/callback", h.ClawUnihubOIDCCallback)
+	// 统一身份账密登录：认证在 unihub（Device API）完成，本地只做账号映射。
+	r.Post("/api/auth/unified/login", h.ClawUnifiedLogin)
 	// 微信小程序手机号登录。与 /api/login 同级公开：微信登录发生在「还没有任何
 	// 凭据」的时刻，走不了融云 command 通道（那条通道要求已连 IM，未登录连不上，
 	// 会死锁到 10s 超时报「融云连接失败」）。业务逻辑与 command 通道共用
