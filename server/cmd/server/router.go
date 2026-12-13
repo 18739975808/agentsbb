@@ -1747,6 +1747,10 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 	r.Get("/api/auth/unihub/callback", h.ClawUnihubOIDCCallback)
 	// 统一身份账密登录：认证在 unihub（Device API）完成，本地只做账号映射。
 	r.Post("/api/auth/unified/login", h.ClawUnifiedLogin)
+	// 站内注册：验证码发送/重发/校验三步，认证与账号创建在 unihub，本地映射。
+	r.Post("/api/auth/unified/register/send", h.ClawUnifiedRegisterSend)
+	r.Post("/api/auth/unified/register/resend", h.ClawUnifiedRegisterResend)
+	r.Post("/api/auth/unified/register/verify", h.ClawUnifiedRegisterVerify)
 	// 微信小程序手机号登录。与 /api/login 同级公开：微信登录发生在「还没有任何
 	// 凭据」的时刻，走不了融云 command 通道（那条通道要求已连 IM，未登录连不上，
 	// 会死锁到 10s 超时报「融云连接失败」）。业务逻辑与 command 通道共用
