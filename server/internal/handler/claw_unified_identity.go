@@ -664,6 +664,123 @@ func (h *Handler) ClawUnifiedRegisterVerify(w http.ResponseWriter, r *http.Reque
 	})
 }
 
+// ---- 验证码登录：手机号在 unihub 侧只开了验证码（密码登录已放开，但保留
+// 验证码登录作为无密码入口），邮箱同样可用。与注册流同形：send → verify。
+
+// ClawUnifiedCodeSend POST /api/auth/unified/code/send
+// body {identifierType: "email"|"phone", identifier}。登录验证码发送（intent=login）。
+func (h *Handler) ClawUnifiedCodeSend(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		IdentifierType string `json:"identifierType"`
+		Identifier     string `json:"identifier"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
+		clawJSON(w, 400, 400, "请求参数错误", nil)
+		return
+	}
+	identifierType := strings.TrimSpace(req.IdentifierType)
+	identifier := strings.TrimSpace(req.Identifier)
+	if (identifierType != "email" && identifierType != "phone") || identifier == "" {
+		clawJSON(w, 400, 400, "请填写正确的邮箱或手机号", nil)
+		return
+	}
+	appID, _, _ := unihubExchangeConfig()
+	if appID == "" {
+		clawJSON(w, 503, 503, "统一登录未配置", nil)
+		return
+	}
+	status, raw, err := unihubDevicePost("/api/device/native/code/send", map[string]interface{}{
+		"appId": appID, "intent": "login", "identifierType": identifierType, "identifier": identifier,
+	})
+	if err != nil {
+		slog.Warn("unified code login: send", "error", err)
+		clawJSON(w, 502, 502, "验证码发送失败，请稍后重试", nil)
+		return
+	}
+	clawRawJSON(w, status, raw)
+}
+
+// ClawUnifiedCodeLogin POST /api/auth/unified/code/login
+// body {verificationId, code}。校验通过即登录（账号不存在时由 unihub 侧拒绝，
+// 我们不做静默注册——注册走注册流），返回标准 LoginResult。
+func (h *Handler) ClawUnifiedCodeLogin(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		VerificationID string `json:"verificationId"`
+		Code           string `json:"code"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
+		clawJSON(w, 400, 400, "请求参数错误", nil)
+		return
+	}
+	if strings.TrimSpace(req.VerificationID) == "" || strings.TrimSpace(req.Code) == "" {
+		clawJSON(w, 400, 400, "请填写验证码", nil)
+		return
+	}
+	appID, _, _ := unihubExchangeConfig()
+	if appID == "" {
+		clawJSON(w, 503, 503, "统一登录未配置", nil)
+		return
+	}
+	status, raw, err := unihubDevicePost("/api/device/native/code/verify", map[string]interface{}{
+		"appId": appID, "verificationId": req.VerificationID, "code": req.Code,
+	})
+	if err != nil {
+		slog.Warn("unified code login: verify", "error", err)
+		clawJSON(w, 502, 502, "登录失败，请稍后重试", nil)
+		return
+	}
+	if status != http.StatusOK {
+		clawRawJSON(w, status, raw)
+		return
+	}
+	var issued struct {
+		Status      string `json:"status"`
+		AccessToken string `json:"accessToken"`
+	}
+	if err := json.Unmarshal(raw, &issued); err != nil || issued.Status != "issued" || issued.AccessToken == "" {
+		slog.Warn("unified code login: unexpected verify response", "status", issued.Status)
+		clawJSON(w, 502, 502, "登录失败，请稍后重试", nil)
+		return
+	}
+	unihubUserID, err := unihubDeviceUserID(issued.AccessToken)
+	if err != nil {
+		slog.Warn("unified code login: session lookup", "error", err)
+		clawJSON(w, 502, 502, "登录失败，请稍后重试", nil)
+		return
+	}
+	ctx := r.Context()
+	user, err := h.clawAppEnsureUser(ctx, unifiedAppID, unihubUserID, "", "")
+	if err != nil {
+		slog.Error("unified code login: ensure user", "unihubUserID", unihubUserID, "error", err)
+		clawJSON(w, 500, 500, "登录失败，请稍后重试", nil)
+		return
+	}
+	if user.Status != "active" {
+		clawJSON(w, 403, 403, "账户已被禁用", nil)
+		return
+	}
+	token, minted := clawResolveLoginToken(user.RCToken, func() (string, error) {
+		if rc := h.clawRong(ctx); rc != nil {
+			return rc.getUserToken(ctx, user.UserID, clawRongDisplayName(user.Nickname, user.Username), user.PortraitURI)
+		}
+		return "", errors.New("rongcloud 未配置")
+	})
+	if minted {
+		_, _ = h.DB.Exec(ctx, "UPDATE claw_im_users SET rongcloud_token=$1 WHERE user_id=$2", token, user.UserID)
+	}
+	if token == "" {
+		clawJSON(w, 500, 500, "登录成功，但获取IM Token失败", nil)
+		return
+	}
+	clawJSON(w, 200, 200, "登录成功", map[string]interface{}{
+		"username":    user.Username,
+		"nickname":    user.Nickname,
+		"portraitUri": user.PortraitURI,
+		"token":       token,
+		"userId":      user.UserID,
+	})
+}
+
 func isAllDigits(s string) bool {
 	for _, r := range s {
 		if r < '0' || r > '9' {
