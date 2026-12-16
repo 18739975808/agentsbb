@@ -54,7 +54,11 @@ jobs:
           # darwin-x64 (Intel) dropped: GitHub retired the macos-13 Intel
           # runners, so that matrix entry queues forever. Intel Macs are not
           # supported (pre-2020 machines); modern Macs use darwin-arm64.
-          - os: macos-latest
+          # macos-latest currently maps to macOS 26 arm64, whose hosted runners
+          # can sit queued until the 15-minute runner-acquisition timeout cancels
+          # the job. macos-15 is also arm64 and reliably available; keep the
+          # darwin-arm64 artifact target unchanged.
+          - os: macos-15
             name: darwin-arm64
             artifact: agentsbb-darwin-arm64
             source: dist/agentsbb
