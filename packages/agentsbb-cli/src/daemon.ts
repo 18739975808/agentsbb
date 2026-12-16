@@ -372,8 +372,10 @@ export interface DaemonOverrides {
     userUnit?: string;
     launchAgent?: string;
     startupVbs?: string;
-    /** Windows 看门狗的 .cmd（计划任务指向它）。 */
+    /** Windows 看门狗的 .cmd（静默 VBS 启动器指向它）。 */
     watchdogCmd?: string;
+    /** 包着 .cmd 的静默启动器（计划任务实际执行 wscript.exe + 这份 .vbs）。 */
+    watchdogVbs?: string;
   };
 }
 
@@ -464,7 +466,8 @@ export function readSupervisorPid(paths: DaemonPaths = defaultDaemonPaths()): nu
 /**
  * 「现在有没有另一个 supervisor 在跑」的**唯一判据**，`start` 与 `run` 共用。
  *
- * pid 文件优先（Windows 上没有命令行可核对），状态文件补上详情。返回 null 表示没有。
+ * pid 文件优先（Windows 上没有命令行可核对），状态文件补上详情，端口单例锁的
+ * 持有者登记兜住「pid/state 缺失或已过期但进程仍持锁在跑」的情况。返回 null 表示没有。
  *
  * 为什么 `run` 也必须自己看一遍：`start` 的拦截只覆盖「通过 start 启动」这一条路，
  * 而 supervisor 还会被别的入口直接拉起 —— 开机自启的 .vbs / 守护脚本的
@@ -477,7 +480,11 @@ export function findLiveSupervisor(
   isAlive: (pid: number) => boolean = defaultIsAlive,
 ): { pid: number; state: SupervisorState | null } | null {
   const state = readSupervisorState(paths);
-  for (const candidate of [readSupervisorPid(paths), state?.pid]) {
+  // 第三个来源是端口单例锁的持有者登记：supervisor 拿到端口锁后、写 pid/state
+  // 之前，或 pid/state 缺失/指向死进程时，它仍是「确实有一份在跑」的证据。
+  // 三处统一参与判断，watchdog/start/stop/status 才不会各自看到不同答案。
+  const lockOwner = readSupervisorLockOwner(paths, isAlive);
+  for (const candidate of [readSupervisorPid(paths), state?.pid, lockOwner ?? undefined]) {
     if (candidate && isAlive(candidate)) {
       return { pid: candidate, state: state && state.pid === candidate ? state : null };
     }
@@ -671,6 +678,9 @@ export function createDaemon(overrides: DaemonOverrides = {}): Daemon {
   // 看门狗脚本放在状态目录（跟着 AGENTSBB_HOME 走），不塞进用户盘符根目录：
   // 它只是个薄壳，真正的判断在 `agentsbb watchdog` 里，升级后自动跟着新 exe 走。
   const WATCHDOG_CMD = autostartPaths.watchdogCmd ?? join(paths.stateDir, "watchdog.cmd");
+  // 计划任务直接运行 .cmd 会先起一个可见的 cmd.exe 控制台（每 5 分钟闪一次黑窗）。
+  // 任务改为执行 wscript.exe + 这份 VBS，由它以窗口样式 0 拉起 .cmd。
+  const WATCHDOG_VBS = autostartPaths.watchdogVbs ?? join(paths.stateDir, "watchdog.vbs");
   // 常驻看门狗 loop 的单实例锁：内容是持有者的 pid，mtime 是「还活着」的心跳。
   const WATCHDOG_LOOP_LOCK = join(paths.stateDir, WATCHDOG_LOOP_PID_FILE);
 
@@ -933,9 +943,27 @@ export function createDaemon(overrides: DaemonOverrides = {}): Daemon {
       // lock 文件只有真正拿到锁的进程会写，这里读它来判断是否另有持锁者。
       const lockOwner = readSupervisorLockOwner(paths, isAlive);
       if (lockOwner === null) {
-        clearSupervisorState(paths);
+        // 没有存活持锁者时仍按原语义清残骸，但若另一个并发启动已经登记了活进程，
+        // 也别把它的 pid/state 清掉。
+        const pidFromFile = readSupervisorPid(paths);
+        const statePid = readSupervisorState(paths)?.pid;
+        const anotherLive =
+          (pidFromFile !== undefined && pidFromFile !== pid && isAlive(pidFromFile)) ||
+          (statePid !== undefined && statePid !== pid && isAlive(statePid));
+        if (!anotherLive) {
+          clearSupervisorState(paths);
+          if (readSupervisorLockOwner(paths, isAlive) === null) clearSupervisorLock(paths);
+        }
         err(`supervisor exited immediately after start (PID ${pid}). Log tail:\n`);
       } else {
+        // pid 文件刚才被本次失败启动覆盖成了死 pid：尽量恢复成真正持锁者的 PID。
+        try {
+          if (readSupervisorPid(paths) === pid) {
+            writeFileSync(paths.pidFile, `${lockOwner}\n`, { mode: 0o600 });
+          }
+        } catch {
+          // 恢复失败不影响「保留状态文件」这条核心保护。
+        }
         err(
           `supervisor exited immediately after start (PID ${pid}): another supervisor ` +
             `(PID ${lockOwner}) holds the singleton port lock. Left pid/state files untouched ` +
@@ -976,7 +1004,7 @@ export function createDaemon(overrides: DaemonOverrides = {}): Daemon {
       clearSupervisorState(paths);
       // lock 文件里可能残留一个已经死掉的持锁者登记（强退没走 release）。
       // 它已经不会被判成孤儿，但留着是垃圾，顺手清掉。
-      clearSupervisorLock(paths);
+      if (readSupervisorLockOwner(paths, isAlive) === null) clearSupervisorLock(paths);
       out(
         stale
           ? "no agentsbb supervisor is running (cleared a stale pid/state file).\n"
@@ -1014,7 +1042,10 @@ export function createDaemon(overrides: DaemonOverrides = {}): Daemon {
     clearSupervisorState(paths);
     // 被 taskkill / SIGKILL 强退的进程没机会 release，lock 登记会残留；按 PID
     // 精确清掉自己这份，别把可能属于别人的新登记删了。
-    if (!isAlive(pid)) clearSupervisorLock(paths, pid);
+    if (!isAlive(pid)) {
+      clearSupervisorLock(paths, pid);
+      if (readSupervisorLockOwner(paths, isAlive) === null) clearSupervisorLock(paths);
+    }
     if (isAlive(pid)) {
       err(`stop failed: PID ${pid} is still alive — run agentsbb stop again.\n`);
       return;
@@ -1140,22 +1171,41 @@ export function createDaemon(overrides: DaemonOverrides = {}): Daemon {
   async function ensureWatchdog(): Promise<{ created: boolean; reason?: string }> {
     if (platform !== "win32") return { created: false, reason: "not-windows" };
     if (!existsSync(STARTUP_VBS)) return { created: false, reason: "no-logon-autostart" };
-    // 先查任务：已存在就一个字节都不动（/Create /F 会把用户可能加过的触发器改回默认）。
+    // 先查任务：任务与静默启动器都在就一个字节都不动。
+    // 旧版本注册的是「计划任务直接跑 watchdog.cmd」——没有 watchdog.vbs，需要就地
+    // 迁移；用 /Change 只改动作、保留用户可能加过的触发器，不用 /Create /F。
     const probe = runCommand("schtasks", ["/Query", "/TN", WATCHDOG_TASK_NAME]);
-    if (probe.status === 0 && existsSync(WATCHDOG_CMD)) return { created: false, reason: "already-installed" };
+    const taskExists = probe.status === 0;
+    const legacyTask = taskExists && existsSync(WATCHDOG_CMD) && !existsSync(WATCHDOG_VBS);
+    if (taskExists && existsSync(WATCHDOG_CMD) && existsSync(WATCHDOG_VBS)) {
+      return { created: false, reason: "already-installed" };
+    }
 
     try {
       mkdirSync(paths.stateDir, { recursive: true });
       mkdirSync(paths.logDir, { recursive: true });
       writeFileSync(WATCHDOG_CMD, windowsWatchdogCmd(), { mode: 0o644 });
+      writeFileSync(WATCHDOG_VBS, windowsWatchdogVbs(), { mode: 0o644 });
     } catch (err) {
       return { created: false, reason: `write-failed: ${err instanceof Error ? err.message : String(err)}` };
+    }
+    const taskRun = windowsWatchdogTaskRun();
+    if (legacyTask) {
+      const changed = runCommand("schtasks", [
+        "/Change", "/TN", WATCHDOG_TASK_NAME,
+        "/TR", taskRun,
+      ]);
+      if (changed.status !== 0) {
+        const detail = `${changed.stdout ?? ""}${changed.stderr ?? ""}`.trim();
+        return { created: false, reason: `schtasks /Change failed: ${detail || `exit ${changed.status}`}` };
+      }
+      return { created: true };
     }
     const created = runCommand("schtasks", [
       "/Create", "/F",
       "/SC", "MINUTE", "/MO", String(WATCHDOG_INTERVAL_MINUTES),
       "/TN", WATCHDOG_TASK_NAME,
-      "/TR", `"${WATCHDOG_CMD}"`,
+      "/TR", taskRun,
     ]);
     if (created.status !== 0) {
       const detail = `${created.stdout ?? ""}${created.stderr ?? ""}`.trim();
@@ -1218,6 +1268,14 @@ export function createDaemon(overrides: DaemonOverrides = {}): Daemon {
       report.note =
         `pid file says ${pidFromFile}, state file says ${state.pid}; ` +
         `reporting the live one (${pid}). Files will be rewritten on the next restart.`;
+    }
+    if (!report.note && live.state === null) {
+      const liveLockOwner = readSupervisorLockOwner(paths, isAlive);
+      if (liveLockOwner === pid) {
+        report.note =
+          `pid/state files do not list the live supervisor; PID ${pid} was recovered ` +
+          "from the singleton port-lock registration. Files will be rewritten on the next restart.";
+      }
     }
     return report;
   }
@@ -1372,8 +1430,9 @@ export function createDaemon(overrides: DaemonOverrides = {}): Daemon {
    *     「只在 install-service 时落盘」而没法被远程升级更新（见 refreshStartupScript
    *     的注释），别在同一个坑里摔第二次。
    *
-   * 输出重定向到 watchdog.log：计划任务默认开一个隐藏窗口，没人看得到 stdout，
-   * 出问题时这是唯一的现场（也是「到底是没触发还是触发了但起不来」的唯一区分依据）。
+   * 计划任务不直接执行它：`windowsWatchdogTaskRun()` 让 wscript.exe 先跑
+   * `watchdog.vbs`，再由 VBS 以 `sh.Run ..., 0, False` 隐藏拉起这份 .cmd。
+   * 输出仍重定向到 watchdog.log —— 没人看得到 stdout，出问题时这是唯一现场。
    */
   function windowsWatchdogCmd(): string {
     const { exec, args } = selfArgv();
@@ -1388,6 +1447,33 @@ export function createDaemon(overrides: DaemonOverrides = {}): Daemon {
       `${cmdline} >> "${log}" 2>&1`,
       "",
     ].join("\r\n");
+  }
+
+  /**
+   * 看门狗 VBS 启动器：以窗口样式 0（隐藏）运行 watchdog.cmd。
+   *
+   * 为什么不能让计划任务直接跑 .cmd：Task Scheduler 在当前用户交互会话里
+   * 启动批处理时会先创建一个可见的 cmd.exe 控制台，于是每 5 分钟闪一次黑窗。
+   * wscript.exe 是 GUI 子系统程序，本身没有控制台；再由 `WshShell.Run` 的 0
+   * 选项隐藏子进程窗口，用户全程看不到黑框，同时 .cmd 里的日志重定向不变。
+   */
+  function windowsWatchdogVbs(): string {
+    const quotedCmd = `"${WATCHDOG_CMD}"`;
+    const literal = `"${quotedCmd.replace(/"/g, '""')}"`;
+    return [
+      "' Generated by `agentsbb install-service`. Remove with `agentsbb uninstall`.",
+      `' Runs "${WATCHDOG_CMD}" with no console window for the ${WATCHDOG_TASK_NAME} task.`,
+      'Set sh = CreateObject("WScript.Shell")',
+      `sh.Run ${literal}, 0, False`,
+      "",
+    ].join("\r\n");
+  }
+
+  /** 计划任务的动作：wscript.exe //B //NoLogo "watchdog.vbs"（完整路径防 PATH 差异）。 */
+  function windowsWatchdogTaskRun(): string {
+    const root = (env.SystemRoot || env.windir || "C:\\Windows").replace(/[\\/]+$/, "");
+    const wscript = `${root}\\System32\\wscript.exe`;
+    return `"${wscript}" //B //NoLogo "${WATCHDOG_VBS}"`;
   }
 
   /**
@@ -1603,6 +1689,7 @@ export function createDaemon(overrides: DaemonOverrides = {}): Daemon {
       mkdirSync(paths.stateDir, { recursive: true });
       mkdirSync(paths.logDir, { recursive: true });
       writeFileSync(WATCHDOG_CMD, windowsWatchdogCmd(), { mode: 0o644 });
+      writeFileSync(WATCHDOG_VBS, windowsWatchdogVbs(), { mode: 0o644 });
 
       // 不传 /RU、不传 /IT：默认就是「当前用户 + 登录后运行」，因此**不需要管理员**。
       // 代价是「开机但没人登录」时不会触发 —— 那种场景 VBS 也起不来，只有装成
@@ -1611,7 +1698,7 @@ export function createDaemon(overrides: DaemonOverrides = {}): Daemon {
         "/Create", "/F",
         "/SC", "MINUTE", "/MO", String(WATCHDOG_INTERVAL_MINUTES),
         "/TN", WATCHDOG_TASK_NAME,
-        "/TR", `"${WATCHDOG_CMD}"`,
+        "/TR", windowsWatchdogTaskRun(),
       ]);
       if (created.status === 0) {
         out(`installed watchdog task: ${WATCHDOG_TASK_NAME} (every ${WATCHDOG_INTERVAL_MINUTES} min)\n`);
@@ -1758,6 +1845,10 @@ export function createDaemon(overrides: DaemonOverrides = {}): Daemon {
       if (existsSync(WATCHDOG_CMD)) {
         rmSync(WATCHDOG_CMD, { force: true });
         removed.push(`watchdog script (${WATCHDOG_CMD})`);
+      }
+      if (existsSync(WATCHDOG_VBS)) {
+        rmSync(WATCHDOG_VBS, { force: true });
+        removed.push(`watchdog launcher (${WATCHDOG_VBS})`);
       }
     }
     // 过渡期：把旧品牌名下登记过的自启也一并清掉，避免 uninstall 留尾巴。

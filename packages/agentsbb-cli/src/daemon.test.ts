@@ -265,18 +265,31 @@ describe("daemon start", () => {
     expect(readFileSync(h.paths.pidFile, "utf8").trim()).toBe("777");
   });
 
-  it("keeps pid/state files when a live lock owner explains the child's instant death", async () => {
-    // 竞态现场：本次 spawn 的进程撞到另一份孤儿持有的端口锁而自杀。此时绝不能
-    // 清掉 pid/state —— 那是孤儿唯一的可发现线索（P0）。
+  it("does not spawn when only the singleton lock registration proves a supervisor is alive", async () => {
     const h = harness();
-    h.alive.add(4242); // 孤儿，持有端口锁
+    h.alive.add(4242);
     writeSupervisorLock(h.paths, 4242);
-    writeFileSync(h.paths.pidFile, "555\n"); // start 刚写下的、已经死掉的本次 PID
+
+    await h.daemon.start();
+
+    expect(h.spawns).toHaveLength(0);
+    expect(h.lines.join("")).toContain("already running: supervisor PID 4242");
+  });
+
+  it("keeps and repairs pid/state when the spawned child dies against a live lock owner", async () => {
+    // 竞态：start 初始检查后才拿到锁的 supervisor（4242）登记了端口锁，本次
+    // 拉起的 555 撞上端口锁立刻退出；不能把 4242 的 pid/state 一起清掉或留在
+    // 555 上。
+    const h = harness({}, { spawnPid: 555 });
+    h.publishOnSpawn = () => {
+      h.alive.add(4242);
+      writeSupervisorLock(h.paths, 4242);
+    };
 
     await expect(h.daemon.start()).rejects.toThrow(/failed to stay up/);
 
     expect(existsSync(h.paths.pidFile)).toBe(true);
-    expect(readFileSync(h.paths.pidFile, "utf8").trim()).toBe("555");
+    expect(readFileSync(h.paths.pidFile, "utf8").trim()).toBe("4242");
     expect(h.errors.join("")).toContain("PID 4242");
     expect(h.errors.join("")).toContain("holds the singleton port lock");
     expect(existsSync(h.paths.lockFile)).toBe(true);
@@ -354,7 +367,7 @@ describe("daemon stop", () => {
     await h.daemon.stop();
 
     expect(h.signals).toEqual([{ pid: 35232, signal: "SIGTERM" }]);
-    expect(h.lines.join("")).toContain("orphaned supervisor PID 35232");
+    expect(h.lines.join("")).toContain("stopping supervisor PID 35232");
     expect(h.lines.join("")).toContain("stopped.");
     expect(existsSync(h.paths.lockFile)).toBe(false);
   });
@@ -501,19 +514,19 @@ describe("daemon status", () => {
     expect(h.daemon.status().autostart).toContain("systemd user service");
   });
 
-  it("reports an orphaned supervisor found only via the port-lock registration", () => {
+  it("reports a lock-only supervisor as running and explains where the PID came from", () => {
     const h = harness();
-    h.alive.add(35232); // 持有端口锁的孤儿，pid/state 文件里没有它
+    h.alive.add(35232);
     writeSupervisorLock(h.paths, 35232);
 
     const report = h.daemon.status();
 
-    expect(report.running).toBe(false); // 不撒谎说在跑
-    expect(report.orphanPid).toBe(35232);
+    expect(report.running).toBe(true);
+    expect(report.pid).toBe(35232);
+    expect(report.orphanPid).toBeUndefined();
+    expect(report.note).toContain("singleton port-lock registration");
     const text = formatDaemonStatus(report, h.paths);
-    expect(text).toContain("orphaned supervisor (PID 35232)");
-    expect(text).toContain("agentsbb stop");
-    expect(text).toContain("start it with: agentsbb start");
+    expect(text).toContain("daemon : running in the background (PID 35232");
   });
 
   it("does not report a dead lock registration as an orphan", () => {
@@ -925,23 +938,25 @@ describe("Windows 看门狗", () => {
     dirs.push(dir);
     const vbs = join(dir, "Startup", "agentsbb.vbs");
     const cmd = join(dir, "watchdog.cmd");
+    const watchdogVbs = join(dir, "watchdog.vbs");
     const h = harness({
       platform: "win32",
       env: { APPDATA: dir, PATH: "C://bin" },
       selfArgv: () => ({ exec: "C://Program Files//agentsbb//agentsbb.exe", args: [] }),
-      autostartPaths: { startupVbs: vbs, watchdogCmd: cmd },
+      autostartPaths: { startupVbs: vbs, watchdogCmd: cmd, watchdogVbs },
       ...extra,
     });
-    return { h, dir, vbs, cmd };
+    return { h, dir, vbs, cmd, watchdogVbs };
   };
 
   it("install-service 除了登录自启，还注册每 5 分钟一次的看门狗任务", async () => {
-    const { h, vbs, cmd } = winHarness();
+    const { h, vbs, cmd, watchdogVbs } = winHarness();
 
     await h.daemon.installService();
 
     expect(existsSync(vbs)).toBe(true);
     expect(existsSync(cmd)).toBe(true);
+    expect(existsSync(watchdogVbs)).toBe(true);
 
     const create = h.commands.find((c) => c.file === "schtasks" && c.args.includes("/Create"));
     expect(create).toBeDefined();
@@ -950,10 +965,13 @@ describe("Windows 看门狗", () => {
     expect(args[args.indexOf("/TN") + 1]).toBe("agentsbb-watchdog");
     expect(args[args.indexOf("/SC") + 1]).toBe("MINUTE");
     expect(args[args.indexOf("/MO") + 1]).toBe("5");
-    // /TR 指向 .cmd（含引号包裹，路径可能带空格），而不是直接拼 exe 命令行：
-    // schtasks 对 /TR 里的引号解析各版本不一致，套一层 .cmd 才稳。
+    // /TR 不再直接跑 .cmd（会闪黑窗），而是 wscript.exe 静默执行 watchdog.vbs。
     const target = args[args.indexOf("/TR") + 1];
-    expect(target).toBe(`"${cmd}"`);
+    expect(target).toContain("wscript.exe");
+    expect(target).toContain("//B");
+    expect(target).toContain("//NoLogo");
+    expect(target).toContain(watchdogVbs);
+    expect(target).not.toContain(cmd);
 
     // 不传 /RU：默认当前用户、登录后运行，因此不需要管理员。
     expect(args).not.toContain("/RU");
@@ -972,6 +990,16 @@ describe("Windows 看门狗", () => {
     expect(body).toContain('"C://Program Files//agentsbb//agentsbb.exe" watchdog');
     expect(body).toContain("watchdog.log");
     expect(body.startsWith("@echo off")).toBe(true);
+  });
+
+  it("watchdog.vbs 用窗口样式 0 隐藏运行 watchdog.cmd（任务本身不闪黑窗）", async () => {
+    const { h, cmd, watchdogVbs } = winHarness();
+
+    await h.daemon.installService();
+
+    const launcher = readFileSync(watchdogVbs, "utf8");
+    expect(launcher).toContain('CreateObject("WScript.Shell")');
+    expect(launcher).toContain(`sh.Run """${cmd}""", 0, False`);
   });
 
   it("默认 runCommand 把 schtasks 的 GBK 报错解成中文（现场是 `错误: 拒绝访问。`）", async () => {
@@ -1064,6 +1092,19 @@ describe("Windows 看门狗", () => {
     expect(h.lines.join("")).toBe("");
   });
 
+  it("watchdog：pid/state 缺失但单例锁登记仍活着时，不误判离线也不重复拉起", async () => {
+    const h = harness();
+    h.alive.add(4242);
+    writeSupervisorLock(h.paths, 4242);
+
+    const started = await h.daemon.watchdog();
+
+    expect(started).toBe(false);
+    expect(h.spawns).toHaveLength(0);
+    expect(h.lines.join("")).toBe("");
+    expect(existsSync(h.paths.pidFile)).toBe(false);
+  });
+
   it("watchdog：supervisor 不在了就拉起来，并在日志里留下时间戳", async () => {
     const h = harness({}, { spawnPid: 777 });
     h.alive.add(777); // 拉起后的新进程
@@ -1096,9 +1137,10 @@ describe("Windows 看门狗", () => {
   });
 
   it("uninstall 连看门狗一起拆：先删任务再删脚本", async () => {
-    const { h, cmd } = winHarness();
+    const { h, cmd, watchdogVbs } = winHarness();
     await h.daemon.installService();
     expect(existsSync(cmd)).toBe(true);
+    expect(existsSync(watchdogVbs)).toBe(true);
     h.commands.length = 0;
 
     await h.daemon.uninstall();
@@ -1107,7 +1149,9 @@ describe("Windows 看门狗", () => {
     expect(del).toBeDefined();
     expect(del!.args[del!.args.indexOf("/TN") + 1]).toBe("agentsbb-watchdog");
     expect(existsSync(cmd)).toBe(false);
+    expect(existsSync(watchdogVbs)).toBe(false);
     expect(h.lines.join("")).toContain("removed watchdog task");
+    expect(h.lines.join("")).toContain("removed watchdog launcher");
   });
 
   it("status 的 autostart 行要能看出「只装了登录自启、没有看门狗」", async () => {
@@ -1137,14 +1181,15 @@ describe("ensureWatchdog（存量设备自愈补装）", () => {
     dirs.push(dir);
     const vbs = join(dir, "Startup", "agentsbb.vbs");
     const cmd = join(dir, "watchdog.cmd");
+    const watchdogVbs = join(dir, "watchdog.vbs");
     const h = harness({
       platform: "win32",
       env: { APPDATA: dir, PATH: "C://bin" },
       selfArgv: () => ({ exec: "C://Program Files//agentsbb//agentsbb.exe", args: [] }),
-      autostartPaths: { startupVbs: vbs, watchdogCmd: cmd },
+      autostartPaths: { startupVbs: vbs, watchdogCmd: cmd, watchdogVbs },
       ...extra,
     });
-    return { h, dir, vbs, cmd };
+    return { h, dir, vbs, cmd, watchdogVbs };
   };
 
   it("从没装过登录自启的设备一律不碰：未经同意不往别人机器上写开机项", async () => {
@@ -1159,7 +1204,7 @@ describe("ensureWatchdog（存量设备自愈补装）", () => {
   });
 
   it("已装登录自启但缺看门狗 → 补上 cmd 与计划任务", async () => {
-    const { h, vbs, cmd } = setup();
+    const { h, vbs, cmd, watchdogVbs } = setup();
     mkdirSync(join(vbs, ".."), { recursive: true });
     writeFileSync(vbs, "rem logon only\n");
 
@@ -1167,22 +1212,45 @@ describe("ensureWatchdog（存量设备自愈补装）", () => {
 
     expect(result).toEqual({ created: true });
     expect(existsSync(cmd)).toBe(true);
+    expect(existsSync(watchdogVbs)).toBe(true);
     const create = h.commands.find((c) => c.file === "schtasks" && c.args.includes("/Create"));
     expect(create).toBeDefined();
     expect(create!.args[create!.args.indexOf("/TN") + 1]).toBe("agentsbb-watchdog");
   });
 
   it("任务已经在了就一个字节都不动（/Create /F 会覆盖用户加过的触发器）", async () => {
-    const { h, vbs, cmd } = setup();
+    const { h, vbs, cmd, watchdogVbs } = setup();
     mkdirSync(join(vbs, ".."), { recursive: true });
     writeFileSync(vbs, "rem logon only\n");
     writeFileSync(cmd, "rem existing watchdog\n");
+    writeFileSync(watchdogVbs, "rem existing launcher\n");
 
     const result = await h.daemon.ensureWatchdog();
 
     expect(result).toEqual({ created: false, reason: "already-installed" });
     expect(readFileSync(cmd, "utf8")).toBe("rem existing watchdog\n");
+    expect(readFileSync(watchdogVbs, "utf8")).toBe("rem existing launcher\n");
     expect(h.commands.filter((c) => c.args.includes("/Create"))).toHaveLength(0);
+    expect(h.commands.filter((c) => c.args.includes("/Change"))).toHaveLength(0);
+  });
+
+  it("旧版任务直接指向 watchdog.cmd → 补 VBS 并用 /Change 迁移为静默动作", async () => {
+    const { h, vbs, cmd, watchdogVbs } = setup();
+    mkdirSync(join(vbs, ".."), { recursive: true });
+    writeFileSync(vbs, "rem logon only\n");
+    writeFileSync(cmd, "rem legacy watchdog\n");
+
+    const result = await h.daemon.ensureWatchdog();
+
+    expect(result).toEqual({ created: true });
+    expect(existsSync(watchdogVbs)).toBe(true);
+    expect(readFileSync(watchdogVbs, "utf8")).toContain(", 0, False");
+    // /Change 保留用户可能加过的触发器，不重新 /Create /F。
+    expect(h.commands.filter((c) => c.args.includes("/Create"))).toHaveLength(0);
+    const change = h.commands.find((c) => c.file === "schtasks" && c.args.includes("/Change"));
+    expect(change).toBeDefined();
+    expect(change!.args[change!.args.indexOf("/TN") + 1]).toBe("agentsbb-watchdog");
+    expect(change!.args[change!.args.indexOf("/TR") + 1]).toContain(watchdogVbs);
   });
 
   it("非 Windows 平台：直接跳过，不去调 schtasks", async () => {
