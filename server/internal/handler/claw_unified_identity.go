@@ -23,6 +23,7 @@ package handler
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/rsa"
@@ -515,6 +516,44 @@ func unihubDeviceUserID(accessToken string) (string, error) {
 }
 
 // unihubDevicePost 调 unihub Device API 的 POST 接口，回传原始 JSON 与状态码。
+// clawUnifiedRongToken 为目标本地用户取融云 token：优先复用库内已存值（多端
+// 共享登录态）；缺失才向融云申请并回写。
+// 融云接口偶发超时/5xx（曾出现「登录成功，但获取IM Token失败」的瞬时失败）：
+// 单次请求加 8s 超时，失败重试一次，且把真实错误写日志（clawResolveLoginToken
+// 会静默吞掉 mint 错误，线上无从排查）。getToken 对同一 userId 幂等，重试安全。
+func (h *Handler) clawUnifiedRongToken(ctx context.Context, user clawAppUser) string {
+	if existing := strings.TrimSpace(user.RCToken); existing != "" {
+		return existing
+	}
+	rc := h.clawRong(ctx)
+	if rc == nil {
+		slog.Warn("unified login: rongcloud not configured", "userId", user.UserID)
+		return ""
+	}
+	name := clawRongDisplayName(user.Nickname, user.Username)
+	var lastErr error
+	for attempt := 1; attempt <= 2; attempt++ {
+		callCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		token, err := rc.getUserToken(callCtx, user.UserID, name, user.PortraitURI)
+		cancel()
+		token = strings.TrimSpace(token)
+		if err == nil && token != "" {
+			if _, dbErr := h.DB.Exec(ctx, "UPDATE claw_im_users SET rongcloud_token=$1 WHERE user_id=$2", token, user.UserID); dbErr != nil {
+				slog.Warn("unified login: persist rongcloud token failed", "userId", user.UserID, "error", dbErr)
+			}
+			return token
+		}
+		if err == nil {
+			err = errors.New("rongcloud returned empty token")
+		}
+		lastErr = err
+		slog.Warn("unified login: mint rongcloud token failed", "userId", user.UserID, "attempt", attempt, "error", err)
+	}
+	slog.Error("unified login: rongcloud token unavailable after retries", "userId", user.UserID, "error", lastErr)
+	return ""
+}
+
+// unihubDevicePost 调 unihub Device API 的 POST 接口，回传原始 JSON 与状态码。
 // 注册流（code/send → code/verify）的 verificationId 是平台侧的会话句柄，
 // 服务端只透传不解析，敏感信息（jar/flow）全部留在 unihub 侧。
 func unihubDevicePost(path string, payload map[string]interface{}) (int, []byte, error) {
@@ -683,15 +722,7 @@ func (h *Handler) ClawUnifiedRegisterVerify(w http.ResponseWriter, r *http.Reque
 		clawJSON(w, 403, 403, "账户已被禁用", nil)
 		return
 	}
-	token, minted := clawResolveLoginToken(user.RCToken, func() (string, error) {
-		if rc := h.clawRong(ctx); rc != nil {
-			return rc.getUserToken(ctx, user.UserID, clawRongDisplayName(user.Nickname, user.Username), user.PortraitURI)
-		}
-		return "", errors.New("rongcloud 未配置")
-	})
-	if minted {
-		_, _ = h.DB.Exec(ctx, "UPDATE claw_im_users SET rongcloud_token=$1 WHERE user_id=$2", token, user.UserID)
-	}
+	token := h.clawUnifiedRongToken(ctx, user)
 	if token == "" {
 		clawJSON(w, 500, 500, "注册成功，但获取IM Token失败", nil)
 		return
@@ -797,15 +828,7 @@ func (h *Handler) ClawUnifiedCodeLogin(w http.ResponseWriter, r *http.Request) {
 		clawJSON(w, 403, 403, "账户已被禁用", nil)
 		return
 	}
-	token, minted := clawResolveLoginToken(user.RCToken, func() (string, error) {
-		if rc := h.clawRong(ctx); rc != nil {
-			return rc.getUserToken(ctx, user.UserID, clawRongDisplayName(user.Nickname, user.Username), user.PortraitURI)
-		}
-		return "", errors.New("rongcloud 未配置")
-	})
-	if minted {
-		_, _ = h.DB.Exec(ctx, "UPDATE claw_im_users SET rongcloud_token=$1 WHERE user_id=$2", token, user.UserID)
-	}
+	token := h.clawUnifiedRongToken(ctx, user)
 	if token == "" {
 		clawJSON(w, 500, 500, "登录成功，但获取IM Token失败", nil)
 		return
@@ -1202,15 +1225,7 @@ func (h *Handler) ClawUnifiedLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 与 /api/login 同口径：复用库内融云 token（多端共享登录态），缺失才 mint。
-	token, minted := clawResolveLoginToken(user.RCToken, func() (string, error) {
-		if rc := h.clawRong(ctx); rc != nil {
-			return rc.getUserToken(ctx, user.UserID, clawRongDisplayName(user.Nickname, user.Username), user.PortraitURI)
-		}
-		return "", errors.New("rongcloud 未配置")
-	})
-	if minted {
-		_, _ = h.DB.Exec(ctx, "UPDATE claw_im_users SET rongcloud_token=$1 WHERE user_id=$2", token, user.UserID)
-	}
+	token := h.clawUnifiedRongToken(ctx, user)
 	if token == "" {
 		clawJSON(w, 500, 500, "登录成功，但获取IM Token失败", nil)
 		return
