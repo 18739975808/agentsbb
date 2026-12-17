@@ -158,6 +158,67 @@ func TestExchangeUnihubUserID(t *testing.T) {
 	}
 }
 
+// ---- 多账户（account_required）→ authorize 换取 accessToken ----------------
+
+func TestUnihubAccessTokenFromResponse(t *testing.T) {
+	// issued：直接返回 accessToken。
+	tok, err := unihubAccessTokenFromResponse("app-1", []byte(`{"status":"issued","accessToken":"tok-single"}`))
+	if err != nil || tok != "tok-single" {
+		t.Fatalf("issued path: tok=%q err=%v", tok, err)
+	}
+	if _, err := unihubAccessTokenFromResponse("app-1", []byte(`{"status":"issued"}`)); err == nil {
+		t.Fatal("issued without accessToken must fail")
+	}
+
+	// account_required：调 authorize 选 personal 账户，shareProfile 必须为 true。
+	var gotBody map[string]interface{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/device/native/authorize" {
+			t.Errorf("unexpected path %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		_, _ = w.Write([]byte(`{"status":"issued","accessToken":"tok-multi"}`))
+	}))
+	defer srv.Close()
+	t.Setenv("UNIHUB_DEVICE_BASE", srv.URL)
+
+	raw := []byte(`{"status":"account_required","authorizationId":"auth-1","user":{"id":"u-1"},"accounts":[{"id":"acc-ent","kind":"enterprise","name":"ACME"},{"id":"acc-per","kind":"personal","name":"me"}]}`)
+	tok, err = unihubAccessTokenFromResponse("app-1", raw)
+	if err != nil || tok != "tok-multi" {
+		t.Fatalf("account_required path: tok=%q err=%v", tok, err)
+	}
+	if gotBody["appId"] != "app-1" || gotBody["authorizationId"] != "auth-1" || gotBody["accountId"] != "acc-per" {
+		t.Fatalf("authorize body mismatch: %+v", gotBody)
+	}
+	if share, ok := gotBody["shareProfile"].(bool); !ok || !share {
+		t.Fatalf("shareProfile must be true, got %+v", gotBody["shareProfile"])
+	}
+
+	// 非 personal 账户兜底取第一个。
+	gotBody = nil
+	raw = []byte(`{"status":"account_required","authorizationId":"auth-2","accounts":[{"id":"acc-1","kind":"enterprise"},{"id":"acc-2","kind":"enterprise"}]}`)
+	if _, err := unihubAccessTokenFromResponse("app-1", raw); err != nil {
+		t.Fatalf("fallback account path: %v", err)
+	}
+	if gotBody["accountId"] != "acc-1" {
+		t.Fatalf("fallback should pick first account, got %+v", gotBody["accountId"])
+	}
+
+	// 缺少 authorizationId / accounts → 报错。
+	if _, err := unihubAccessTokenFromResponse("app-1", []byte(`{"status":"account_required","accounts":[{"id":"a"}]}`)); err == nil {
+		t.Fatal("account_required without authorizationId must fail")
+	}
+	if _, err := unihubAccessTokenFromResponse("app-1", []byte(`{"status":"account_required","authorizationId":"auth-3","accounts":[]}`)); err == nil {
+		t.Fatal("account_required without accounts must fail")
+	}
+	// 未知状态 → 报错。
+	if _, err := unihubAccessTokenFromResponse("app-1", []byte(`{"status":"mfa_required"}`)); err == nil {
+		t.Fatal("unknown status must fail")
+	}
+}
+
 // ---- 方案 B：state / PKCE / JWKS ----------------------------------------
 
 func TestUnifiedStateSignVerify(t *testing.T) {

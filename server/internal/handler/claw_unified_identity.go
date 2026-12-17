@@ -405,36 +405,80 @@ func unihubDeviceLogin(appID, identifier, password string) (string, error) {
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("unihub device login status %d", resp.StatusCode)
 	}
+	// issued 路径不带 user 字段（sessionResponse 只回 status/accessToken），
+	// userId 要拿 accessToken 再查 /api/device/session；多账户（个人+企业）会
+	// 返回 account_required，由 unihubAccessTokenFromResponse 调 authorize 换取。
+	accessToken, err := unihubAccessTokenFromResponse(appID, raw)
+	if err != nil {
+		return "", err
+	}
+	return unihubDeviceUserID(accessToken)
+}
+
+// unihubDeviceAccount 是 account_required 响应里可选的付款账户。
+type unihubDeviceAccount struct {
+	ID   string `json:"id"`
+	Kind string `json:"kind"`
+	Name string `json:"name"`
+}
+
+// unihubAccessTokenFromResponse 把 native 登录 / 验证码校验返回的会话结果解析成
+// 设备 accessToken。单账户直接 issued；多账户（加入了企业账户）返回
+// account_required，按《UniHub 多账号绑定规范》再调 /api/device/native/authorize
+// 换取（必须显式传 shareProfile:true，否则后续补绑/换绑接口会 403）。
+// 账户选择：优先个人账户（kind=personal），否则取 unihub 返回的第一个；
+// 虾说只用该令牌换 userId 做身份映射，不消费模型额度，故选定哪个付款账户不影响身份。
+func unihubAccessTokenFromResponse(appID string, raw []byte) (string, error) {
 	var out struct {
-		Status string `json:"status"`
-		User   *struct {
-			ID string `json:"id"`
-		} `json:"user"`
-		Accounts []struct {
-			ID string `json:"id"`
-		} `json:"accounts"`
+		Status          string                `json:"status"`
+		AccessToken     string                `json:"accessToken"`
+		AuthorizationID string                `json:"authorizationId"`
+		Accounts        []unihubDeviceAccount `json:"accounts"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return "", err
 	}
-	// issued 路径不带 user 字段（sessionResponse 只回 status/accessToken），
-	// userId 要拿 accessToken 再查 /api/device/session。
-	if out.Status == "issued" {
-		var token struct {
+	switch out.Status {
+	case "issued":
+		if out.AccessToken == "" {
+			return "", errors.New("unihub device response missing accessToken")
+		}
+		return out.AccessToken, nil
+	case "account_required":
+		if out.AuthorizationID == "" || len(out.Accounts) == 0 {
+			return "", errors.New("unihub account_required missing authorizationId/accounts")
+		}
+		chosen := out.Accounts[0]
+		for _, a := range out.Accounts {
+			if a.Kind == "personal" {
+				chosen = a
+				break
+			}
+		}
+		status, authRaw, err := unihubDevicePost("/api/device/native/authorize", map[string]interface{}{
+			"appId": appID, "authorizationId": out.AuthorizationID,
+			"accountId": chosen.ID, "shareProfile": true,
+		})
+		if err != nil {
+			return "", err
+		}
+		if status != http.StatusOK {
+			return "", fmt.Errorf("unihub authorize status %d", status)
+		}
+		var authorized struct {
+			Status      string `json:"status"`
 			AccessToken string `json:"accessToken"`
 		}
-		if err := json.Unmarshal(raw, &token); err != nil || token.AccessToken == "" {
-			return "", errors.New("unihub device login missing accessToken")
+		if err := json.Unmarshal(authRaw, &authorized); err != nil {
+			return "", err
 		}
-		return unihubDeviceUserID(token.AccessToken)
-	}
-	if out.Status == "account_required" {
-		if len(out.Accounts) == 1 && out.User != nil && out.User.ID != "" {
-			return out.User.ID, nil
+		if authorized.Status != "issued" || authorized.AccessToken == "" {
+			return "", fmt.Errorf("unihub authorize status %s", authorized.Status)
 		}
-		return "", errors.New("unihub account_required")
+		return authorized.AccessToken, nil
+	default:
+		return "", fmt.Errorf("unihub device login status %s", out.Status)
 	}
-	return "", fmt.Errorf("unihub device login status %s", out.Status)
 }
 
 // unihubDeviceUserID 用设备 Bearer 查当前 unihub userId。
@@ -616,16 +660,13 @@ func (h *Handler) ClawUnifiedRegisterVerify(w http.ResponseWriter, r *http.Reque
 		clawRawJSON(w, status, raw)
 		return
 	}
-	var issued struct {
-		Status      string `json:"status"`
-		AccessToken string `json:"accessToken"`
-	}
-	if err := json.Unmarshal(raw, &issued); err != nil || issued.Status != "issued" || issued.AccessToken == "" {
-		slog.Warn("unified register: unexpected verify response", "status", issued.Status)
+	accessToken, err := unihubAccessTokenFromResponse(appID, raw)
+	if err != nil {
+		slog.Warn("unified register: unexpected verify response", "error", err)
 		clawJSON(w, 502, 502, "注册失败，请稍后重试", nil)
 		return
 	}
-	unihubUserID, err := unihubDeviceUserID(issued.AccessToken)
+	unihubUserID, err := unihubDeviceUserID(accessToken)
 	if err != nil {
 		slog.Warn("unified register: session lookup", "error", err)
 		clawJSON(w, 502, 502, "注册失败，请稍后重试", nil)
@@ -733,16 +774,13 @@ func (h *Handler) ClawUnifiedCodeLogin(w http.ResponseWriter, r *http.Request) {
 		clawRawJSON(w, status, raw)
 		return
 	}
-	var issued struct {
-		Status      string `json:"status"`
-		AccessToken string `json:"accessToken"`
-	}
-	if err := json.Unmarshal(raw, &issued); err != nil || issued.Status != "issued" || issued.AccessToken == "" {
-		slog.Warn("unified code login: unexpected verify response", "status", issued.Status)
+	accessToken, err := unihubAccessTokenFromResponse(appID, raw)
+	if err != nil {
+		slog.Warn("unified code login: unexpected verify response", "error", err)
 		clawJSON(w, 502, 502, "登录失败，请稍后重试", nil)
 		return
 	}
-	unihubUserID, err := unihubDeviceUserID(issued.AccessToken)
+	unihubUserID, err := unihubDeviceUserID(accessToken)
 	if err != nil {
 		slog.Warn("unified code login: session lookup", "error", err)
 		clawJSON(w, 502, 502, "登录失败，请稍后重试", nil)
