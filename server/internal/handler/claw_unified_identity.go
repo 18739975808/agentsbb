@@ -239,6 +239,39 @@ func (h *Handler) ClawBenmaAssertLogin(w http.ResponseWriter, r *http.Request) {
 	h.unifiedLoginRedirect(w, r, claims.Sub, claims.Name, claims.Email)
 }
 
+// clawRequireClawUserOrAssertion 解析请求身份：带 X-Benma-Assertion 头时
+// 走犇马本地 service 签的断言（与 /auth/benma/assert 同源：验签 + exp +
+// nonce 去重，用户经 clawAppEnsureUser 映射到同一个虾说账号）；否则回落
+// Bearer 登录态（web 页面）。供配对授权页在犇马面板内直接使用。
+func (h *Handler) clawRequireClawUserOrAssertion(w http.ResponseWriter, r *http.Request) (string, bool) {
+	assertion := strings.TrimSpace(r.Header.Get("X-Benma-Assertion"))
+	if assertion == "" {
+		return h.clawRequireClawUser(w, r)
+	}
+	now := time.Now()
+	claims, err := verifyBenmaAssertion(benmaAssertSecret(), assertion, now)
+	if err != nil {
+		slog.Warn("claw: benma assertion rejected", "error", err)
+		clawJSON(w, 401, 401, "身份断言无效", nil)
+		return "", false
+	}
+	if claims.Nonce == "" || unifiedNonceSeen("benma-pair:"+claims.Nonce, time.Unix(claims.Exp, 0), now) {
+		clawJSON(w, 401, 401, "身份断言已失效，请重试", nil)
+		return "", false
+	}
+	user, err := h.clawAppEnsureUser(r.Context(), unifiedAppID, claims.Sub, claims.Name, "")
+	if err != nil {
+		slog.Error("claw: ensure user from benma assertion", "error", err)
+		clawJSON(w, 500, 500, "账号初始化失败", nil)
+		return "", false
+	}
+	if user.Status != "active" {
+		clawJSON(w, 403, 403, "账号已停用", nil)
+		return "", false
+	}
+	return user.UserID, true
+}
+
 // ==========================================================================
 // 方案 B：标准 OIDC（授权码 + PKCE S256 + JWKS 验签）
 // ==========================================================================
