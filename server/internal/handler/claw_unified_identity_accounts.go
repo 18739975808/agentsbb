@@ -1117,3 +1117,14 @@ func (h *Handler) ClawUnifiedStoreTopupStatus(w http.ResponseWriter, r *http.Req
 	status, raw, err := unihubDeviceGet("/api/device/topups/"+url.PathEscape(id), sess.AccessToken)
 	writeUnihubProxy(w, status, raw, err, "store/topups/status")
 }
+
+// ClawUnifiedStoreActivity GET /api/auth/unified/store/activity
+// 当前身份的 AI 模型积分消费明细（unihub /api/device/activity）。
+func (h *Handler) ClawUnifiedStoreActivity(w http.ResponseWriter, r *http.Request) {
+	sess, ok := h.requireUnihubSession(w, r)
+	if !ok {
+		return
+	}
+	status, raw, err := unihubDeviceGet("/api/device/activity", sess.AccessToken)
+	writeUnihubProxy(w, status, raw, err, "store/activity")
+}

@@ -1765,6 +1765,7 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 	r.Post("/api/auth/unified/store/checkout", h.ClawUnifiedStoreCheckout)
 	r.Post("/api/auth/unified/store/topups", h.ClawUnifiedStoreTopup)
 	r.Get("/api/auth/unified/store/topups/{id}", h.ClawUnifiedStoreTopupStatus)
+	r.Get("/api/auth/unified/store/activity", h.ClawUnifiedStoreActivity)
 	// 微信小程序手机号登录。与 /api/login 同级公开：微信登录发生在「还没有任何
 	// 凭据」的时刻，走不了融云 command 通道（那条通道要求已连 IM，未登录连不上，
 	// 会死锁到 10s 超时报「融云连接失败」）。业务逻辑与 command 通道共用
