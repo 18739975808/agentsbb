@@ -1752,6 +1752,7 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 	r.Post("/api/auth/unified/code/login", h.ClawUnifiedCodeLogin)
 	// 多账户登录时用户选定身份后调 authorize 换设备令牌（已在登录态时即切换身份）。
 	r.Post("/api/auth/unified/authorize", h.ClawUnifiedAuthorize)
+	r.Post("/api/auth/unified/switch", h.ClawUnifiedSwitch)
 	// 账号中心：当前身份、邮箱/手机号补绑换绑、套餐与商品卡（均需虾说登录态）。
 	r.Get("/api/auth/unified/identity", h.ClawUnifiedIdentity)
 	r.Get("/api/auth/unified/contact/options", h.ClawUnifiedContactOptions)

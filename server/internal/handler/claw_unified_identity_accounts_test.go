@@ -37,6 +37,26 @@ func TestParseUnihubAuthOutcomeAndAccounts(t *testing.T) {
 	}
 }
 
+func TestUnifiedPendingLoginSingleUse(t *testing.T) {
+	id, err := putUnifiedPendingLogin(
+		[]unihubAccount{{ID: "acc-1", Kind: "personal", Name: "me"}},
+		map[string]string{"acc-1": "tok-1"},
+	)
+	if err != nil || id == "" {
+		t.Fatalf("put pending: id=%q err=%v", id, err)
+	}
+	p, ok := takeUnifiedPendingLogin(id)
+	if !ok || p.Tokens["acc-1"] != "tok-1" || len(p.Accounts) != 1 {
+		t.Fatalf("take pending mismatch: ok=%v p=%+v", ok, p)
+	}
+	if _, ok := takeUnifiedPendingLogin(id); ok {
+		t.Fatal("pending login must be single-use")
+	}
+	if _, ok := takeUnifiedPendingLogin("not-exist"); ok {
+		t.Fatal("unknown pending id must fail")
+	}
+}
+
 func TestUnihubDeviceSessionAndBearerPost(t *testing.T) {
 	var gotAuth, gotPath string
 	var gotBody map[string]interface{}

@@ -740,7 +740,7 @@ func (h *Handler) ClawUnifiedRegisterVerify(w http.ResponseWriter, r *http.Reque
 	}
 	switch outcome.Status {
 	case "issued":
-		h.completeUnifiedDeviceLogin(w, r, outcome.AccessToken, nil)
+		h.completeUnifiedDeviceLogin(w, r, outcome.AccessToken, nil, nil)
 	case "account_required":
 		respondUnifiedAccountChoice(w, outcome)
 	default:
@@ -826,7 +826,7 @@ func (h *Handler) ClawUnifiedCodeLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	switch outcome.Status {
 	case "issued":
-		h.completeUnifiedDeviceLogin(w, r, outcome.AccessToken, nil)
+		h.completeUnifiedDeviceLogin(w, r, outcome.AccessToken, nil, nil)
 	case "account_required":
 		respondUnifiedAccountChoice(w, outcome)
 	default:
@@ -1208,9 +1208,18 @@ func (h *Handler) ClawUnifiedLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	switch outcome.Status {
 	case "issued":
-		h.completeUnifiedDeviceLogin(w, r, outcome.AccessToken, nil)
+		h.completeUnifiedDeviceLogin(w, r, outcome.AccessToken, nil, nil)
 	case "account_required":
-		// 多账户（个人 + 企业）：返回可选身份列表，由前端选择后调 authorize。
+		// 多账户（个人 + 企业）：密码登录阶段顺手为全部身份预取设备令牌，
+		// authorizationId 用一次性事务号承载预取令牌；前端选择后调 authorize
+		// 完成登录，之后切换身份可直接复用令牌实现一键切换。
+		accounts := normalizeUnihubAccounts(outcome.Accounts)
+		if tokens, ok := prefetchUnifiedAccountTokens(appID, identifier, req.Password, outcome, accounts); ok {
+			if txnID, err := putUnifiedPendingLogin(accounts, tokens); err == nil {
+				respondUnifiedAccountChoiceWithAuthID(w, outcome, txnID)
+				return
+			}
+		}
 		respondUnifiedAccountChoice(w, outcome)
 	default:
 		slog.Warn("unified login: unexpected auth status", "status", outcome.Status)

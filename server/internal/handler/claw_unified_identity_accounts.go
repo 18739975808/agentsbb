@@ -323,13 +323,164 @@ func mergeUnihubAccounts(accounts []unihubAccount, add unihubAccount) []unihubAc
 	return out
 }
 
+// ---- 多身份设备令牌缓存（一键切换身份） -------------------------------------
+//
+// unihub Device API 没有"切换付款账户"接口：设备令牌与账户绑定，换账户必须
+// 重新拿一次 authorize。为了做到点击即切、不让用户重新登录，密码登录时由
+// 服务端用同一账密为账号的全部身份分别换取设备令牌（加密存 DB，TTL ≤ 8h）；
+// 切换时直接复用对应身份的令牌，无需密码/验证码。
+
+type unifiedPendingLogin struct {
+	Accounts  []unihubAccount
+	Tokens    map[string]string
+	ExpiresAt time.Time
+}
+
+var (
+	unifiedPendingMu  sync.Mutex
+	unifiedPendingMap = map[string]unifiedPendingLogin{}
+)
+
+func putUnifiedPendingLogin(accounts []unihubAccount, tokens map[string]string) (string, error) {
+	id, err := unifiedRandomURLSafe(24)
+	if err != nil {
+		return "", err
+	}
+	now := time.Now()
+	unifiedPendingMu.Lock()
+	defer unifiedPendingMu.Unlock()
+	for k, v := range unifiedPendingMap {
+		if now.After(v.ExpiresAt) {
+			delete(unifiedPendingMap, k)
+		}
+	}
+	unifiedPendingMap[id] = unifiedPendingLogin{Accounts: accounts, Tokens: tokens, ExpiresAt: now.Add(10 * time.Minute)}
+	return id, nil
+}
+
+func takeUnifiedPendingLogin(id string) (unifiedPendingLogin, bool) {
+	unifiedPendingMu.Lock()
+	defer unifiedPendingMu.Unlock()
+	p, ok := unifiedPendingMap[id]
+	if !ok {
+		return unifiedPendingLogin{}, false
+	}
+	delete(unifiedPendingMap, id)
+	if time.Now().After(p.ExpiresAt) {
+		return unifiedPendingLogin{}, false
+	}
+	return p, true
+}
+
+func (h *Handler) saveUnihubAccountToken(ctx context.Context, clawUserID, accountID, accessToken string, expiresAt time.Time) error {
+	box := unihubTokenBox()
+	if box == nil {
+		return errors.New("unihub token box unavailable")
+	}
+	sealed, err := box.Seal([]byte(accessToken))
+	if err != nil {
+		return err
+	}
+	_, err = h.DB.Exec(ctx, `
+		INSERT INTO claw_unihub_account_tokens (claw_user_id, account_id, access_token_enc, expires_at, updated_at)
+		VALUES ($1, $2, $3, $4, now())
+		ON CONFLICT (claw_user_id, account_id) DO UPDATE SET
+			access_token_enc = EXCLUDED.access_token_enc,
+			expires_at = EXCLUDED.expires_at,
+			updated_at = now()`, clawUserID, accountID, sealed, expiresAt)
+	return err
+}
+
+func (h *Handler) loadUnihubAccountToken(ctx context.Context, clawUserID, accountID string) (string, time.Time, bool) {
+	var enc []byte
+	var expiresAt time.Time
+	err := h.DB.QueryRow(ctx, `
+		SELECT access_token_enc, expires_at FROM claw_unihub_account_tokens
+		 WHERE claw_user_id = $1 AND account_id = $2`, clawUserID, accountID).Scan(&enc, &expiresAt)
+	if err != nil {
+		return "", time.Time{}, false
+	}
+	box := unihubTokenBox()
+	if box == nil || len(enc) == 0 {
+		return "", time.Time{}, false
+	}
+	raw, err := box.Open(enc)
+	if err != nil {
+		return "", time.Time{}, false
+	}
+	return string(raw), expiresAt, true
+}
+
+func (h *Handler) deleteUnihubAccountToken(ctx context.Context, clawUserID, accountID string) {
+	_, _ = h.DB.Exec(ctx, `DELETE FROM claw_unihub_account_tokens WHERE claw_user_id = $1 AND account_id = $2`, clawUserID, accountID)
+}
+
+// unihubAuthorizeChosenAccount 调 unihub authorize 选定付款账户换取设备令牌。
+func unihubAuthorizeChosenAccount(appID, authorizationID, accountID string) (string, error) {
+	status, raw, err := unihubDevicePost("/api/device/native/authorize", map[string]interface{}{
+		"appId": appID, "authorizationId": authorizationID, "accountId": accountID, "shareProfile": true,
+	})
+	if err != nil {
+		return "", err
+	}
+	if status != http.StatusOK {
+		return "", fmt.Errorf("unihub authorize status %d", status)
+	}
+	var issued struct {
+		Status      string `json:"status"`
+		AccessToken string `json:"accessToken"`
+	}
+	if err := json.Unmarshal(raw, &issued); err != nil {
+		return "", err
+	}
+	if issued.Status != "issued" || issued.AccessToken == "" {
+		return "", fmt.Errorf("unihub authorize status %s", issued.Status)
+	}
+	return issued.AccessToken, nil
+}
+
+// prefetchUnifiedAccountTokens 在密码登录阶段一次性为账号的全部身份换取设备
+// 令牌：首个身份复用本次登录返回的 authorizationId，其余身份用同一账密重新
+// 向 unihub 登录领取新的 authorizationId。全程服务端完成，不保存密码。
+func prefetchUnifiedAccountTokens(appID, identifier, password string, initial unihubDeviceAuthOutcome, accounts []unihubAccount) (map[string]string, bool) {
+	tokens := map[string]string{}
+	if len(accounts) == 0 || initial.AuthorizationID == "" {
+		return tokens, false
+	}
+	for i, acc := range accounts {
+		authID := initial.AuthorizationID
+		if i > 0 {
+			o, err := unihubDeviceLoginOutcome(appID, identifier, password)
+			if err != nil {
+				slog.Warn("unified login: prefetch re-login failed", "accountId", acc.ID, "error", err)
+				continue
+			}
+			if o.Status != "account_required" || o.AuthorizationID == "" {
+				continue
+			}
+			authID = o.AuthorizationID
+		}
+		tok, err := unihubAuthorizeChosenAccount(appID, authID, acc.ID)
+		if err != nil {
+			slog.Warn("unified login: prefetch authorize failed", "accountId", acc.ID, "error", err)
+			continue
+		}
+		tokens[acc.ID] = tok
+	}
+	return tokens, len(tokens) > 0
+}
+
 // respondUnifiedAccountChoice 把 unihub 的 account_required 结果回给前端，
 // 由用户选择身份后调 POST /api/auth/unified/authorize 完成登录。
 func respondUnifiedAccountChoice(w http.ResponseWriter, out unihubDeviceAuthOutcome) {
+	respondUnifiedAccountChoiceWithAuthID(w, out, out.AuthorizationID)
+}
+
+func respondUnifiedAccountChoiceWithAuthID(w http.ResponseWriter, out unihubDeviceAuthOutcome, authID string) {
 	accounts := normalizeUnihubAccounts(out.Accounts)
 	clawJSON(w, 200, 200, "account_required", map[string]interface{}{
 		"status":          "account_required",
-		"authorizationId": out.AuthorizationID,
+		"authorizationId": authID,
 		"accounts":        accounts,
 		"user":            out.User,
 	})
@@ -337,7 +488,7 @@ func respondUnifiedAccountChoice(w http.ResponseWriter, out unihubDeviceAuthOutc
 
 // completeUnifiedDeviceLogin 在拿到设备 accessToken 后完成本地登录：
 // 查 unihub 用户 → 本地幂等建号/取号 → 保存身份与加密令牌 → 签融云 token。
-func (h *Handler) completeUnifiedDeviceLogin(w http.ResponseWriter, r *http.Request, accessToken string, accountsHint []unihubAccount) {
+func (h *Handler) completeUnifiedDeviceLogin(w http.ResponseWriter, r *http.Request, accessToken string, accountsHint []unihubAccount, extraTokens map[string]string) {
 	ctx := r.Context()
 	info, err := unihubDeviceSession(accessToken)
 	if err != nil {
@@ -396,6 +547,20 @@ func (h *Handler) completeUnifiedDeviceLogin(w http.ResponseWriter, r *http.Requ
 	}); err != nil {
 		slog.Warn("unified login: save unihub session", "userId", user.UserID, "error", err)
 	}
+	// 缓存各身份的设备令牌，供后续一键切换身份复用。
+	if info.AccountID != "" {
+		if err := h.saveUnihubAccountToken(ctx, user.UserID, info.AccountID, accessToken, info.ExpiresAt); err != nil {
+			slog.Warn("unified login: save account token", "userId", user.UserID, "error", err)
+		}
+	}
+	for accID, tok := range extraTokens {
+		if accID == "" || accID == info.AccountID || tok == "" {
+			continue
+		}
+		if err := h.saveUnihubAccountToken(ctx, user.UserID, accID, tok, time.Now().Add(8*time.Hour)); err != nil {
+			slog.Warn("unified login: save extra account token", "userId", user.UserID, "accountId", accID, "error", err)
+		}
+	}
 	// 登录即同步 unihub 资料：本地用户表的邮箱/手机号始终以 unihub 为准。
 	syncUnihubContacts(ctx, h, user.UserID, strings.ToLower(strings.TrimSpace(info.Email)), strings.TrimSpace(info.Phone))
 	token := h.clawUnifiedRongToken(ctx, user)
@@ -440,6 +605,27 @@ func (h *Handler) ClawUnifiedAuthorize(w http.ResponseWriter, r *http.Request) {
 		clawJSON(w, 503, 503, "统一登录未配置", nil)
 		return
 	}
+	// 密码登录阶段已为全部身份预取令牌（transactionId 即 authorizationId）：
+	// 直接取所选身份的令牌完成登录，并保存全部身份令牌。
+	if pending, ok := takeUnifiedPendingLogin(authID); ok {
+		found := false
+		for _, a := range pending.Accounts {
+			if a.ID == accountID {
+				found = true
+				break
+			}
+		}
+		tok := ""
+		if found {
+			tok = pending.Tokens[accountID]
+		}
+		if tok == "" {
+			clawJSON(w, 409, 409, "unihub_relogin_required", nil)
+			return
+		}
+		h.completeUnifiedDeviceLogin(w, r, tok, pending.Accounts, pending.Tokens)
+		return
+	}
 	status, raw, err := unihubDevicePost("/api/device/native/authorize", map[string]interface{}{
 		"appId": appID, "authorizationId": authID, "accountId": accountID, "shareProfile": true,
 	})
@@ -462,7 +648,114 @@ func (h *Handler) ClawUnifiedAuthorize(w http.ResponseWriter, r *http.Request) {
 		clawJSON(w, 502, 502, "登录失败，请稍后重试", nil)
 		return
 	}
-	h.completeUnifiedDeviceLogin(w, r, issued.AccessToken, normalizeUnihubAccounts(req.Accounts))
+	h.completeUnifiedDeviceLogin(w, r, issued.AccessToken, normalizeUnihubAccounts(req.Accounts), nil)
+}
+
+// ClawUnifiedSwitch POST /api/auth/unified/switch
+// body {accountId} —— 已在登录态下直接切换身份（付款账户）：读取登录时预取的该
+// 身份设备令牌，校验 unihub 会话仍有效且属于同一用户后更新本地会话（不改变
+// 虾说登录态），无需退出或重新登录。令牌缺失/过期时返回 409
+// unihub_switch_requires_verify，由前端引导重新验证。
+func (h *Handler) ClawUnifiedSwitch(w http.ResponseWriter, r *http.Request) {
+	userID, ok := h.clawRequireClawUser(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		AccountID string `json:"accountId"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&req); err != nil {
+		clawJSON(w, 400, 400, "请求参数错误", nil)
+		return
+	}
+	accountID := strings.TrimSpace(req.AccountID)
+	if accountID == "" {
+		clawJSON(w, 400, 400, "请选择要切换的身份", nil)
+		return
+	}
+	ctx := r.Context()
+	sess, err := h.loadUnihubSession(ctx, userID)
+	if err != nil {
+		slog.Warn("unified switch: load session", "error", err)
+		clawJSON(w, 500, 500, "读取账号信息失败", nil)
+		return
+	}
+	if sess == nil {
+		clawJSON(w, 409, 409, "unihub_relogin_required", nil)
+		return
+	}
+	if accountID == sess.AccountID {
+		clawJSON(w, 200, 200, "ok", map[string]interface{}{
+			"identity": map[string]interface{}{
+				"connected": true, "unihubUserId": sess.UnihubUserID,
+				"accountId": sess.AccountID, "accountKind": sess.AccountKind, "accountName": sess.AccountName,
+				"accounts": normalizeAccountList(sess.Accounts), "tokenValid": true,
+				"expiresAt": sess.ExpiresAt.UTC().Format(time.RFC3339),
+			},
+		})
+		return
+	}
+	acc := unihubAccount{ID: accountID}
+	found := false
+	for _, a := range sess.Accounts {
+		if a.ID == accountID {
+			acc = a
+			found = true
+			break
+		}
+	}
+	if !found {
+		clawJSON(w, 404, 404, "identity_not_found", nil)
+		return
+	}
+	tok, exp, hasTok := h.loadUnihubAccountToken(ctx, userID, accountID)
+	if !hasTok || time.Now().After(exp) {
+		clawJSON(w, 409, 409, "unihub_switch_requires_verify", nil)
+		return
+	}
+	info, err := unihubDeviceSession(tok)
+	if err != nil || info.UserID != sess.UnihubUserID || (info.AccountID != "" && info.AccountID != accountID) {
+		slog.Warn("unified switch: cached token invalid", "accountId", accountID, "error", err)
+		h.deleteUnihubAccountToken(ctx, userID, accountID)
+		clawJSON(w, 409, 409, "unihub_switch_requires_verify", nil)
+		return
+	}
+	kind, name := acc.Kind, acc.Name
+	if kind == "" || name == "" {
+		if fromStore, ok := unihubDeviceStoreAccount(tok); ok && fromStore.ID == accountID {
+			if fromStore.Kind != "" {
+				kind = fromStore.Kind
+			}
+			if fromStore.Name != "" {
+				name = fromStore.Name
+			}
+		}
+	}
+	if kind == "" {
+		kind = "personal"
+	}
+	if name == "" {
+		name = "个人账户"
+	}
+	sess.AccountID = accountID
+	sess.AccountKind = kind
+	sess.AccountName = name
+	sess.AccessToken = tok
+	sess.ExpiresAt = info.ExpiresAt
+	sess.Accounts = mergeUnihubAccounts(sess.Accounts, unihubAccount{ID: accountID, Kind: kind, Name: name})
+	if err := h.saveUnihubSession(ctx, *sess); err != nil {
+		slog.Warn("unified switch: save session", "userId", userID, "error", err)
+		clawJSON(w, 500, 500, "切换身份失败", nil)
+		return
+	}
+	clawJSON(w, 200, 200, "ok", map[string]interface{}{
+		"identity": map[string]interface{}{
+			"connected": true, "unihubUserId": sess.UnihubUserID,
+			"accountId": accountID, "accountKind": kind, "accountName": name,
+			"accounts": normalizeAccountList(sess.Accounts), "tokenValid": true,
+			"expiresAt": sess.ExpiresAt.UTC().Format(time.RFC3339),
+		},
+	})
 }
 
 // ClawUnifiedIdentity GET /api/auth/unified/identity —— 当前登录用户的 unihub
