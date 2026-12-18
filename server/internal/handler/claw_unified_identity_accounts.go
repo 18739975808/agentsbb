@@ -1053,8 +1053,11 @@ func (h *Handler) ClawUnifiedStore(w http.ResponseWriter, r *http.Request) {
 }
 
 // ClawUnifiedStoreCheckout POST /api/auth/unified/store/checkout
-// body {versionId, tierId, idempotencyKey, quantity?, autoRenew?} —— 从当前身份
-// 的钱包余额扣款购买套餐 / 积分包。
+// body:
+//   - {versionId, tierId, idempotencyKey, quantity?, autoRenew?} 普通购买
+//   - {operation:"quote", versionId, tierId, autoRenew?} 查询个人套餐升级报价
+//   - {versionId, tierId, idempotencyKey, autoRenew?, upgrade:{oldSubscriptionId, estimatedReturnMinor}}
+//     执行个人套餐升级（按报价折抵旧套餐剩余价值）。
 func (h *Handler) ClawUnifiedStoreCheckout(w http.ResponseWriter, r *http.Request) {
 	sess, ok := h.requireUnihubSession(w, r)
 	if !ok {
@@ -1066,20 +1069,52 @@ func (h *Handler) ClawUnifiedStoreCheckout(w http.ResponseWriter, r *http.Reques
 		IdempotencyKey string `json:"idempotencyKey"`
 		Quantity       *int   `json:"quantity"`
 		AutoRenew      *bool  `json:"autoRenew"`
+		Operation      string `json:"operation"`
+		Upgrade        *struct {
+			OldSubscriptionID    string      `json:"oldSubscriptionId"`
+			EstimatedReturnMinor interface{} `json:"estimatedReturnMinor"`
+		} `json:"upgrade"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&req); err != nil {
 		clawJSON(w, 400, 400, "请求参数错误", nil)
 		return
 	}
-	if strings.TrimSpace(req.VersionID) == "" || strings.TrimSpace(req.TierID) == "" || strings.TrimSpace(req.IdempotencyKey) == "" {
+	versionID := strings.TrimSpace(req.VersionID)
+	tierID := strings.TrimSpace(req.TierID)
+	if strings.TrimSpace(req.Operation) == "quote" {
+		if versionID == "" || tierID == "" {
+			clawJSON(w, 400, 400, "请求参数错误", nil)
+			return
+		}
+		payload := map[string]interface{}{
+			"operation": "quote", "versionId": versionID, "tierId": tierID,
+		}
+		if req.AutoRenew != nil {
+			payload["autoRenew"] = *req.AutoRenew
+		}
+		status, raw, err := unihubDeviceBearerPost("/api/device/checkout", sess.AccessToken, payload)
+		writeUnihubProxy(w, status, raw, err, "store/checkout/quote")
+		return
+	}
+	if versionID == "" || tierID == "" || strings.TrimSpace(req.IdempotencyKey) == "" {
 		clawJSON(w, 400, 400, "请求参数错误", nil)
 		return
 	}
 	payload := map[string]interface{}{
-		"versionId": strings.TrimSpace(req.VersionID), "tierId": strings.TrimSpace(req.TierID),
+		"versionId": versionID, "tierId": tierID,
 		"idempotencyKey": strings.TrimSpace(req.IdempotencyKey),
 	}
-	if req.Quantity != nil {
+	if req.Upgrade != nil {
+		oldSubID := strings.TrimSpace(req.Upgrade.OldSubscriptionID)
+		if oldSubID == "" || req.Upgrade.EstimatedReturnMinor == nil {
+			clawJSON(w, 400, 400, "请求参数错误", nil)
+			return
+		}
+		payload["upgrade"] = map[string]interface{}{
+			"oldSubscriptionId":    oldSubID,
+			"estimatedReturnMinor": req.Upgrade.EstimatedReturnMinor,
+		}
+	} else if req.Quantity != nil {
 		payload["quantity"] = *req.Quantity
 	}
 	if req.AutoRenew != nil {
