@@ -1750,6 +1750,20 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 	// 验证码登录：手机号/邮箱收码即登（unihub 校验，本地映射）。
 	r.Post("/api/auth/unified/code/send", h.ClawUnifiedCodeSend)
 	r.Post("/api/auth/unified/code/login", h.ClawUnifiedCodeLogin)
+	// 多账户登录时用户选定身份后调 authorize 换设备令牌（已在登录态时即切换身份）。
+	r.Post("/api/auth/unified/authorize", h.ClawUnifiedAuthorize)
+	// 账号中心：当前身份、邮箱/手机号补绑换绑、套餐与商品卡（均需虾说登录态）。
+	r.Get("/api/auth/unified/identity", h.ClawUnifiedIdentity)
+	r.Get("/api/auth/unified/contact/options", h.ClawUnifiedContactOptions)
+	r.Post("/api/auth/unified/contact/verify-identity/send-code", h.ClawUnifiedContactVerifySendCode)
+	r.Post("/api/auth/unified/contact/verify-identity", h.ClawUnifiedContactVerifyIdentity)
+	r.Post("/api/auth/unified/contact/bind/send-code", h.ClawUnifiedContactBindSendCode)
+	r.Post("/api/auth/unified/contact/bind/confirm", h.ClawUnifiedContactBindConfirm)
+	r.Get("/api/auth/unified/store/public", h.ClawUnifiedStorePublic)
+	r.Get("/api/auth/unified/store", h.ClawUnifiedStore)
+	r.Post("/api/auth/unified/store/checkout", h.ClawUnifiedStoreCheckout)
+	r.Post("/api/auth/unified/store/topups", h.ClawUnifiedStoreTopup)
+	r.Get("/api/auth/unified/store/topups/{id}", h.ClawUnifiedStoreTopupStatus)
 	// 微信小程序手机号登录。与 /api/login 同级公开：微信登录发生在「还没有任何
 	// 凭据」的时刻，走不了融云 command 通道（那条通道要求已连 IM，未登录连不上，
 	// 会死锁到 10s 超时报「融云连接失败」）。业务逻辑与 command 通道共用
