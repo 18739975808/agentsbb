@@ -622,10 +622,16 @@ func clawRawJSON(w http.ResponseWriter, status int, raw []byte) {
 			delete(m, "error")
 		}
 	}
-	if message == "" && status != http.StatusOK {
+	code := status
+	if status >= http.StatusOK && status < http.StatusMultipleChoices {
+		// 2xx 一律按成功业务码 200 返回：unihub 的 checkout 等接口会返回 201 Created，
+		// 前端统一以 envelope.code === 200 判成功，直接透传 201 会被误判成失败。
+		code = http.StatusOK
+		message = ""
+	} else if message == "" {
 		message = "request_failed"
 	}
-	clawJSON(w, status, status, message, data)
+	clawJSON(w, status, code, message, data)
 }
 
 // ClawUnifiedRegisterStart POST /api/auth/unified/register/send
