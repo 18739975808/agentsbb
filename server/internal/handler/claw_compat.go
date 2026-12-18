@@ -1243,6 +1243,10 @@ func (h *Handler) ClawBindPairing(w http.ResponseWriter, r *http.Request) {
 	}
 	// 绑定时 bindAgentsToMachine 会写好 claimed_by_user_id 投影列，需要连接池。
 	h.clawAttachNodeClaimDB()
+	if qErr := h.clawCheckDeviceBindLimit(r.Context(), userID, session); qErr != nil {
+		clawJSON(w, http.StatusTooManyRequests, http.StatusTooManyRequests, clawDeviceLimitText(qErr), qErr.Data())
+		return
+	}
 	results, err := h.RongCloudNode.BindAgents(r.Context(), session, req.Agents, userID, req.Force)
 	if err != nil {
 		if conflicts := clawBindOwnerConflicts(err); conflicts != nil {

@@ -563,6 +563,10 @@ func (h *Handler) completeUnifiedDeviceLogin(w http.ResponseWriter, r *http.Requ
 	}
 	// 登录即同步 unihub 资料：本地用户表的邮箱/手机号始终以 unihub 为准。
 	syncUnihubContacts(ctx, h, user.UserID, strings.ToLower(strings.TrimSpace(info.Email)), strings.TrimSpace(info.Phone))
+	// 同步当前生效会员套餐到本地套餐配置（用于设备数、圆桌成员数等配额限制）。
+	if snap, ok := unihubDeviceStoreSnapshot(accessToken); ok {
+		h.syncUnifiedPlanTier(ctx, user.UserID, snap.TierID)
+	}
 	token := h.clawUnifiedRongToken(ctx, user)
 	if token == "" {
 		clawJSON(w, 500, 500, "登录成功，但获取IM Token失败", nil)
@@ -721,15 +725,15 @@ func (h *Handler) ClawUnifiedSwitch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	kind, name := acc.Kind, acc.Name
-	if kind == "" || name == "" {
-		if fromStore, ok := unihubDeviceStoreAccount(tok); ok && fromStore.ID == accountID {
-			if fromStore.Kind != "" {
-				kind = fromStore.Kind
-			}
-			if fromStore.Name != "" {
-				name = fromStore.Name
-			}
+	var activeTier string
+	if snap, ok := unihubDeviceStoreSnapshot(tok); ok && snap.Account.ID == accountID {
+		if snap.Account.Kind != "" {
+			kind = snap.Account.Kind
 		}
+		if snap.Account.Name != "" {
+			name = snap.Account.Name
+		}
+		activeTier = snap.TierID
 	}
 	if kind == "" {
 		kind = "personal"
@@ -748,6 +752,7 @@ func (h *Handler) ClawUnifiedSwitch(w http.ResponseWriter, r *http.Request) {
 		clawJSON(w, 500, 500, "切换身份失败", nil)
 		return
 	}
+	h.syncUnifiedPlanTier(ctx, userID, activeTier)
 	clawJSON(w, 200, 200, "ok", map[string]interface{}{
 		"identity": map[string]interface{}{
 			"connected": true, "unihubUserId": sess.UnihubUserID,
@@ -792,7 +797,8 @@ func (h *Handler) ClawUnifiedIdentity(w http.ResponseWriter, r *http.Request) {
 				sess.ExpiresAt = info.ExpiresAt
 				changed = true
 			}
-			if acct, ok := unihubDeviceStoreAccount(sess.AccessToken); ok && acct.ID == sess.AccountID {
+			if snap, ok := unihubDeviceStoreSnapshot(sess.AccessToken); ok && snap.Account.ID == sess.AccountID {
+				acct := snap.Account
 				if acct.Kind != "" && acct.Kind != sess.AccountKind {
 					sess.AccountKind = acct.Kind
 					changed = true
@@ -802,6 +808,7 @@ func (h *Handler) ClawUnifiedIdentity(w http.ResponseWriter, r *http.Request) {
 					changed = true
 				}
 				sess.Accounts = mergeUnihubAccounts(sess.Accounts, acct)
+				h.syncUnifiedPlanTier(ctx, sess.ClawUserID, snap.TierID)
 			}
 			syncUnihubContacts(ctx, h, sess.ClawUserID, strings.ToLower(strings.TrimSpace(info.Email)), strings.TrimSpace(info.Phone))
 			if changed {
@@ -1021,6 +1028,9 @@ func (h *Handler) ClawUnifiedStore(w http.ResponseWriter, r *http.Request) {
 	}
 	status, raw, err := unihubDeviceGet("/api/device/store", sess.AccessToken)
 	if err == nil && status == http.StatusOK {
+		if tierID, ok := unihubActiveTierFromStoreRaw(raw); ok {
+			h.syncUnifiedPlanTier(r.Context(), sess.ClawUserID, tierID)
+		}
 		var store struct {
 			Account unihubAccount `json:"account"`
 		}

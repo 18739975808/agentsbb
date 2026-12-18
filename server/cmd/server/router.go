@@ -1822,6 +1822,8 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 	// 配额与半成品列表（讨论组引导式创建与配额）：C 端预检 / 会话列表合并。
 	r.Get("/api/quota/me", h.ClawGetMyQuota)
 	r.Get("/api/my/discussions", h.ClawListMyDiscussions)
+	// 公开的套餐配置（后台按套餐维护的说明、额度与主推排序），前台套餐卡片读取。
+	r.Get("/api/claw/plans", h.ClawPublicListPlans)
 
 	// AgentsBB admin (虾说后台) compatibility API — /api/admin/*
 	r.Post("/api/admin/auth/login", h.ClawAdminLogin)
@@ -1843,6 +1845,10 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 	// 之前这一层只能在代码里改常量，运营侧完全无法调整 3/5/1。
 	r.Get("/api/admin/quota/default-plan", h.ClawAdminGetDefaultQuotaPlan)
 	r.Put("/api/admin/quota/default-plan", h.ClawAdminPutDefaultQuotaPlan)
+	// 套餐配置（每个套餐的说明、设备数、圆桌角色数、讨论组/群/聊天室上限、主推与排序）。
+	r.Get("/api/admin/plans", h.ClawAdminListPlans)
+	r.Post("/api/admin/plans", h.ClawAdminCreatePlan)
+	r.Put("/api/admin/plans/{id}", h.ClawAdminUpdatePlan)
 	r.Get("/api/admin/stats", h.ClawAdminStats)
 	r.Get("/api/admin/audit-logs", h.ClawAdminAuditLogs)
 	r.Get("/api/admin/system/config", h.ClawAdminSystemConfigList)

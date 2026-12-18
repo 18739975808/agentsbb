@@ -303,6 +303,10 @@ func (h *Handler) ClawBindPairingByCode(w http.ResponseWriter, r *http.Request) 
 		clawJSON(w, 409, 409, "设备尚未连接，请先在终端运行 agentsbb pair", nil)
 		return
 	}
+	if qErr := h.clawCheckDeviceBindLimit(r.Context(), userID, session); qErr != nil {
+		clawJSON(w, http.StatusTooManyRequests, http.StatusTooManyRequests, clawDeviceLimitText(qErr), qErr.Data())
+		return
+	}
 	var req struct {
 		Agents []string `json:"agents"`
 		// Force 见 ClawBindPairing：用户确认换绑后才由前端置真。

@@ -116,6 +116,7 @@ func newRongCloudFactory(deps ChannelDeps) channel.Factory {
 			creation.workflowAvailable = discussionRuntime.roundtablePolicyAvailable
 			// 配额服务（Nil 放行）：空组直建 / 群创建 / 聊天室创建三入口共用。
 			discussionRuntime.quota = deps.Quota
+			creation.quota = deps.Quota
 			// 进程内控制门面：MCP 侧建组/确认/推进都走它，与 C 端同一套 action。
 			if deps.DiscussionControlSink != nil {
 				deps.DiscussionControlSink(newDiscussionControl(discussionRuntime, logger))
