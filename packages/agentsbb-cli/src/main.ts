@@ -858,6 +858,9 @@ export function buildProgram(opts: BuildProgramOpts): Command {
     .option("--server <url>", "Quukk server base URL", DEFAULT_SERVER_URL)
     .option("--name <name>", "node display name")
     .option("--ai-type <type>", "agent platform (claude, codex, opencode, ...)", "opencode")
+    // 犇马面板直绑用：显式上报 agent 清单（含 superwagie 这类无 CLI 的虚拟
+    // 平台）。缺省仍走 PATH 扫描；重复值会被服务端与 CLI 去重。
+    .option("--agents <agents...>", "agent platforms to report on register (comma or space separated)")
     .option("--no-start", "do not start the background supervisor after authorization")
     .action(
       async (cmdOpts: {
@@ -865,6 +868,7 @@ export function buildProgram(opts: BuildProgramOpts): Command {
         server: string;
         name?: string;
         aiType: string;
+        agents?: string[];
         start: boolean;
       }) => {
         const api = opts.apiFactory(cmdOpts.server);
@@ -880,11 +884,20 @@ export function buildProgram(opts: BuildProgramOpts): Command {
         }
         const foundAgents = await discoverAgents({});
         const agentNames = foundAgents.map((a) => a.name);
+        // 显式清单优先：以逗号分隔值也拆开，去重保序。服务端绑定校验只认
+        // register 时上报的清单，虚拟平台（superwagie）必须由设备上报。
+        const explicitAgents = (cmdOpts.agents ?? [])
+          .flatMap((value) => value.split(","))
+          .map((value) => value.trim())
+          .filter(Boolean);
+        const reportedAgents = explicitAgents.length > 0
+          ? [...new Set(explicitAgents)]
+          : agentNames;
         const pairing = {
           server: cmdOpts.server,
           name: cmdOpts.name,
           aiType: cmdOpts.aiType,
-          agents: agentNames,
+          agents: reportedAgents,
         };
 
         // Manual path: a ticket someone copied out of the web app. Unchanged
@@ -901,7 +914,7 @@ export function buildProgram(opts: BuildProgramOpts): Command {
           machineId: (opts.machineId ?? machineId)(),
           hostname: os.hostname(),
           platform: process.platform,
-          agents: agentNames,
+          agents: reportedAgents,
         });
         opts.stdout.write(
           [
