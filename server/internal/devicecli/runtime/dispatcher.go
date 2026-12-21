@@ -1179,6 +1179,13 @@ func (d *Dispatcher) runStreamedTurn(ctx context.Context, req streamTurnRequest)
 		d.mu.Unlock()
 	}()
 	artifactSnapshot := d.snapshotArtifacts()
+	var onPermissionRequest func(agentrun.AcpPermissionRequest)
+	if req.conversationType == 1 {
+		sessionKey := interactionSessionKey(req)
+		onPermissionRequest = func(permission agentrun.AcpPermissionRequest) {
+			d.registerProtocolPermissionInteraction(ctx, permission, req.requesterID, sessionKey)
+		}
+	}
 
 	if d.deps.SendStream == nil {
 		out, err := d.withSessionResume(turnCtx, req.sessionKey, func(resumeID string) (string, error) {
@@ -1186,7 +1193,7 @@ func (d *Dispatcher) runStreamedTurn(ctx context.Context, req streamTurnRequest)
 				ExecPath: d.deps.ExecPath, AgentName: d.deps.AgentName, AgentIdentity: d.deps.AgentIdentity,
 				Prompt: req.prompt, Model: req.model, SessionKey: req.sessionKey, ResumeSessionID: resumeID,
 				Cwd: d.deps.Cwd, FsRestricted: req.fsRestricted, BehaviorPrompt: req.behaviorPrompt,
-				Terse: req.terse,
+				Terse: req.terse, OnPermissionRequest: onPermissionRequest,
 			})
 		})
 		if err != nil {
@@ -1286,7 +1293,7 @@ func (d *Dispatcher) runStreamedTurn(ctx context.Context, req streamTurnRequest)
 				ExecPath: d.deps.ExecPath, AgentName: d.deps.AgentName, AgentIdentity: d.deps.AgentIdentity,
 				Prompt: currentPrompt, Model: req.model, SessionKey: req.sessionKey, ResumeSessionID: resumeID,
 				Cwd: d.deps.Cwd, FsRestricted: req.fsRestricted, BehaviorPrompt: req.behaviorPrompt,
-				Terse:            req.terse,
+				Terse: req.terse, OnPermissionRequest: onPermissionRequest,
 				OnChunk:          func(delta string) { sendDelta(delta, "", nil) },
 				OnReasoningChunk: func(chunk string) { sendDelta("", chunk, nil) },
 				OnActivity:       func(steps []activity.Step) { sendDelta("", "", steps) },

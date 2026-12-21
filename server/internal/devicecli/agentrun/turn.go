@@ -46,14 +46,15 @@ type TurnOptions struct {
 	Terse           bool
 	Timeout         time.Duration
 	// Env nil inherits the device environment; non-nil replaces it.
-	Env              []string
-	MaxOutputBytes   int
-	HardOutputBytes  int64
-	OnChunk          func(delta string)
-	OnReasoningChunk func(chunk string)
-	OnActivity       func(steps []activity.Step)
-	OnSessionID      func(id string)
-	Logf             func(format string, args ...interface{})
+	Env                 []string
+	MaxOutputBytes      int
+	HardOutputBytes     int64
+	OnChunk             func(delta string)
+	OnReasoningChunk    func(chunk string)
+	OnActivity          func(steps []activity.Step)
+	OnSessionID         func(id string)
+	OnPermissionRequest func(req AcpPermissionRequest)
+	Logf                func(format string, args ...interface{})
 }
 
 func jsLen(text string) int {
@@ -112,6 +113,47 @@ func dshExecuteLine(opts TurnOptions, now time.Time) string {
 // through callbacks, extracting the authoritative final text on success and
 // preserving partial output on output truncation or runtime error frames.
 func RunAgentTurn(ctx context.Context, opts TurnOptions) (string, error) {
+	return runAgentTurn(ctx, opts, runHeadlessAgentTurn)
+}
+
+func runAgentTurn(ctx context.Context, opts TurnOptions, headless func(context.Context, TurnOptions) (string, error)) (string, error) {
+	if ctx.Err() != nil {
+		return "", ErrTurnAborted
+	}
+	if spec, ok := AcpTurnSpecFor(opts.AgentName); ok {
+		prompt := opts.Prompt
+		if opts.BehaviorPrompt != "" {
+			prompt = opts.BehaviorPrompt + "\n\n---\n\n" + opts.Prompt
+		}
+		out, err := RunAcpTurn(ctx, AcpTurnOptions{
+			ExecPath: opts.ExecPath, Spec: spec, Prompt: prompt, Model: opts.Model,
+			Cwd: opts.Cwd, Timeout: opts.Timeout, ResumeSessionID: opts.ResumeSessionID,
+			FsRestricted: opts.FsRestricted, OnChunk: opts.OnChunk,
+			OnReasoningChunk: opts.OnReasoningChunk, OnActivity: opts.OnActivity,
+			OnSessionID: opts.OnSessionID, OnPermissionRequest: opts.OnPermissionRequest,
+			Logger: func(message string) {
+				if opts.Logf != nil {
+					opts.Logf("%s", message)
+				}
+			},
+		})
+		if err == nil {
+			return out, nil
+		}
+		var startupErr *AcpStartupError
+		if errors.As(err, &startupErr) {
+			if opts.Logf != nil {
+				opts.Logf("%s ACP 不可用，回退 headless：%s\n%s ACP unavailable — falling back to headless: %s",
+					spec.Label, err.Error(), spec.Label, err.Error())
+			}
+			return headless(ctx, opts)
+		}
+		return "", err
+	}
+	return headless(ctx, opts)
+}
+
+func runHeadlessAgentTurn(ctx context.Context, opts TurnOptions) (string, error) {
 	if ctx.Err() != nil {
 		return "", ErrTurnAborted
 	}

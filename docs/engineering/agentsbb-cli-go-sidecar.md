@@ -128,8 +128,16 @@
     回灌（headless 软确认与选项提问均作为同一会话的新一轮输入续流，并携带原操作
     描述/原问题与全部选项）；流式路径识别 running 的原生 question/ask_user 工具
     入参转选择卡片并中止轮次；私聊按 Agent 类型在行为提示中追加操作确认/提问协议
-    （ACP 类仅追加提问协议）。暂未接入 ACP 协议级权限回调（registerPermission
-    protocol 模式）。
+    （ACP 类仅追加提问协议）；ACP 协议级权限回调已接通（OnPermissionRequest
+    登记 protocol pending 并发送权限卡片，点选映射回真实 optionId/拒绝 JSON-RPC
+    回复，fsRestricted 强制拒绝，超时按拒绝处理）。
+  - ACP 回合通道：kiro-cli/qodercli/qoderclicn/traecli/dim/reasonix 走 ACP 服务
+    回合（JSON-RPC 请求/响应与通知分发：initialize、grok 认证方式选择、session
+    new/load/resume 及占用重试、set_config_option、set_model 候选回退且失败不静默、
+    prompt、完成前 session/close 与优雅退出；session/update 正文/思考流、工具
+    call/update 转 activity、交付物取最后工具调用后的文本；等待用户授权时不自动
+    批准；启动前失败回退 headless，prompt 发出后失败不重跑；单行 8MB 上限、超时/
+    取消杀进程树）。
   - 产物采集与上报：artifacts 包在回合前后对工作目录拍快照取差集（递归深度 4、
     条目预算 4000、忽略依赖/构建/隐藏目录与 cm-revise 临时文件、按扩展名筛选、
     单文件 25MB 上限、mtime 1ms 容差、按修改时间倒序最多 8 个）；runtime 回合
@@ -144,7 +152,7 @@
     noInteractiveTools 关闭 question/ask_user、lean/terse 覆写 1.x/2.x build
     提示、lean 关闭选中模型 reasoning、按 agent/lean/terse 独立文件落盘并以
     OPENCODE_CONFIG 注入子进程环境）；your_turn 非私聊轮次向 Agent 传 Terse。
-    其余未迁移：Codex 输出风格段与冷启动自愈、ACP、opencode serve、旧 CLI 合并、
+    其余未迁移：Codex 输出风格段与冷启动自愈、opencode serve、旧 CLI 合并、
     sidecar 内置打包。
 - 旧 Go CLI 合并待处理同名命令语义：agent（旧=工作区智能体管理 / 新=按账号启停）、
   login（旧=登录工作区 / 新=刷新设备 IM token）、daemon（旧=工作区任务守护进程 /

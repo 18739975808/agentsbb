@@ -134,9 +134,13 @@ func (d *Dispatcher) registerQuestionInteraction(ctx context.Context, parsed int
 }
 
 func (d *Dispatcher) expireInteraction(cardID string) {
+	d.expireInteractionMatching(cardID, nil)
+}
+
+func (d *Dispatcher) expireInteractionMatching(cardID string, expected *pendingInteraction) {
 	d.mu.Lock()
 	pending := d.pendingInteractions[cardID]
-	if pending == nil || pending.consumed {
+	if pending == nil || pending.consumed || (expected != nil && pending != expected) {
 		d.mu.Unlock()
 		return
 	}
@@ -155,6 +159,43 @@ func (d *Dispatcher) expireInteraction(cardID string) {
 		return
 	}
 	_ = d.sendInteractionCardUpdate(context.Background(), pending.requesterID, cardID, "已超时，操作已取消。")
+}
+
+func (d *Dispatcher) registerProtocolPermissionInteraction(ctx context.Context, req agentrun.AcpPermissionRequest, requesterID, sessionKey string) string {
+	permissionID := "perm-" + sessionKey + "-" + req.ID
+	choices := append([]interaction.PermissionChoice(nil), req.Choices...)
+	request := interaction.PermissionInteractionRequest{
+		Kind: "permission", PermissionID: permissionID, Permission: req.Permission,
+		Choices: choices, RequesterID: requesterID, SessionKey: sessionKey,
+	}
+	pending := &pendingInteraction{
+		kind: "permission", permissionID: permissionID, permission: req.Permission,
+		choices: choices, requesterID: requesterID, sessionKey: sessionKey,
+		permissionMode: "protocol", expiresAt: d.deps.Now().Add(interactionTTL).UnixMilli(),
+	}
+	pending.reply = func(reply interaction.PermissionReply) {
+		if optionID, ok := interaction.ResolvePermissionOptionID(choices, reply); ok {
+			if req.ReplyOptionID != nil {
+				req.ReplyOptionID(optionID)
+			}
+			return
+		}
+		if req.Reject != nil {
+			req.Reject()
+		}
+	}
+	pending.timer = time.AfterFunc(interactionTTL, func() { d.expireInteractionMatching(permissionID, pending) })
+	d.mu.Lock()
+	if previous := d.pendingInteractions[permissionID]; previous != nil && previous != pending {
+		previous.consumed = true
+		if previous.timer != nil {
+			previous.timer.Stop()
+		}
+	}
+	d.pendingInteractions[permissionID] = pending
+	d.mu.Unlock()
+	_ = d.sendInteractionCardMessage(ctx, requesterID, interaction.BuildPermissionCard(request))
+	return permissionID
 }
 
 func (d *Dispatcher) emitInteractionCardsFromText(ctx context.Context, text, requesterID, sessionKey string) string {

@@ -10,6 +10,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/devicecli/agentrun"
 	"github.com/multica-ai/multica/server/internal/devicecli/interaction"
 	"github.com/multica-ai/multica/server/internal/devicecli/permissions"
+	"github.com/multica-ai/multica/server/internal/devicecli/protocol"
 )
 
 func testPermissionCardAction(permissionID, reply, fromUserID string, conversationType int) InboundIMMessage {
@@ -367,5 +368,131 @@ func TestBehaviorPromptForTurnAppendsProtocolWithSeparator(t *testing.T) {
 	}
 	if behaviorPromptForTurn("", "") != "" {
 		t.Fatal("empty agent should not inject protocol")
+	}
+}
+
+func TestDispatcherProtocolPermissionInteraction(t *testing.T) {
+	h := newDispatcherHarness(t)
+	h.dispatch.deps.SendStream = nil
+	choices := interaction.MapACPOptionsToChoices([]interaction.ACPOption{
+		{OptionID: "allow_once", Kind: "allow_once"},
+		{OptionID: "allow_always", Kind: "allow_always"},
+		{OptionID: "reject_once", Kind: "reject_once"},
+	})
+	replyCalls := 0
+	replyOptionID := ""
+	rejected := false
+	h.runner.fn = func(_ context.Context, opts agentrun.TurnOptions) (string, error) {
+		if opts.OnPermissionRequest == nil {
+			t.Error("private ACP turn missing OnPermissionRequest")
+			return "done", nil
+		}
+		opts.OnPermissionRequest(agentrun.AcpPermissionRequest{
+			ID: "7", Permission: "删除文件", Choices: choices,
+			ReplyOptionID: func(id string) { replyCalls++; replyOptionID = id },
+			Reject:        func() { rejected = true },
+		})
+		return "完成", nil
+	}
+	if err := h.dispatch.Handle(context.Background(), privateTextMessage("uid-protocol-perm", "帮我删文件", "")); err != nil {
+		t.Fatal(err)
+	}
+	cardSection := testInteractionSection(t, testLastSentByObject(t, h, "card_message"), "permission")
+	permissionID, _ := cardSection["permissionId"].(string)
+	if permissionID != "perm-cm-private-user-1-7" || cardSection["permission"] != "删除文件" {
+		t.Fatalf("permission card = %+v", cardSection)
+	}
+	if buttons, _ := cardSection["buttons"].([]interface{}); len(buttons) != 3 {
+		t.Fatalf("buttons = %+v", cardSection["buttons"])
+	}
+	if replyCalls != 0 || rejected {
+		t.Fatal("permission reply fired before user action")
+	}
+
+	if err := h.dispatch.Handle(context.Background(), testPermissionCardAction(permissionID, "once", "user-2", 1)); err != nil {
+		t.Fatal(err)
+	}
+	if replyCalls != 0 {
+		t.Fatal("wrong user should not answer the permission request")
+	}
+	click := testPermissionCardAction(permissionID, "always", "user-1", 1)
+	if err := h.dispatch.Handle(context.Background(), click); err != nil {
+		t.Fatal(err)
+	}
+	if replyCalls != 1 || replyOptionID != "allow_always" || rejected {
+		t.Fatalf("permission reply calls=%d option=%q rejected=%v", replyCalls, replyOptionID, rejected)
+	}
+	update := testLastSentByObject(t, h, "card_update")
+	if !strings.Contains(update.Content, "已处理：始终允许") {
+		t.Fatalf("card_update = %s", update.Content)
+	}
+	if err := h.dispatch.Handle(context.Background(), click); err != nil {
+		t.Fatal(err)
+	}
+	if replyCalls != 1 {
+		t.Fatal("duplicate click should not reply twice")
+	}
+
+	// Timeout without a reject option invokes the protocol reject callback.
+	h2 := newDispatcherHarness(t)
+	h2.dispatch.deps.SendStream = nil
+	rejected = false
+	replyCalls = 0
+	onlyAllow := interaction.MapACPOptionsToChoices([]interaction.ACPOption{{OptionID: "allow_once", Kind: "allow_once"}})
+	h2.runner.fn = func(_ context.Context, opts agentrun.TurnOptions) (string, error) {
+		opts.OnPermissionRequest(agentrun.AcpPermissionRequest{
+			ID: "9", Permission: "执行命令", Choices: onlyAllow,
+			ReplyOptionID: func(string) { replyCalls++ },
+			Reject:        func() { rejected = true },
+		})
+		return "完成", nil
+	}
+	if err := h2.dispatch.Handle(context.Background(), privateTextMessage("uid-protocol-timeout", "跑命令", "")); err != nil {
+		t.Fatal(err)
+	}
+	h2.dispatch.expireInteraction("perm-cm-private-user-1-9")
+	if !rejected || replyCalls != 0 {
+		t.Fatalf("timeout reject=%v replyCalls=%d", rejected, replyCalls)
+	}
+	if update := testLastSentByObject(t, h2, "card_update"); !strings.Contains(update.Content, "已超时，按「拒绝」处理。") {
+		t.Fatalf("timeout update = %s", update.Content)
+	}
+
+	// Timeout with a reject option offered resolves to that optionId.
+	h3 := newDispatcherHarness(t)
+	replyOptionID = ""
+	permissionID = h3.dispatch.registerProtocolPermissionInteraction(context.Background(), agentrun.AcpPermissionRequest{
+		ID: "10", Permission: "写文件", Choices: choices,
+		ReplyOptionID: func(id string) { replyOptionID = id },
+		Reject:        func() { t.Error("should resolve reject_once instead of protocol error") },
+	}, "user-1", "cm-private-user-1")
+	if permissionID != "perm-cm-private-user-1-10" {
+		t.Fatalf("permission id = %q", permissionID)
+	}
+	h3.dispatch.expireInteraction(permissionID)
+	if replyOptionID != "reject_once" {
+		t.Fatalf("timeout option = %q", replyOptionID)
+	}
+}
+
+func TestNonPrivateTurnOmitsPermissionCallback(t *testing.T) {
+	h := newDispatcherHarness(t)
+	sawCallback := false
+	sawRequest := false
+	h.runner.fn = func(_ context.Context, opts agentrun.TurnOptions) (string, error) {
+		sawRequest = true
+		sawCallback = opts.OnPermissionRequest != nil
+		return "ok", nil
+	}
+	cmd, _ := protocol.EncodeCommand("req-group-perm", "discussion", "your_turn", map[string]interface{}{
+		"conversation_type": float64(3), "chatroom_id": "room-1", "role_prompt": "你是成员",
+	})
+	if err := h.dispatch.Handle(context.Background(), InboundIMMessage{
+		ObjectName: "command", FromUserID: "node-1", Content: cmd,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !sawRequest || sawCallback {
+		t.Fatalf("sawRequest=%v sawCallback=%v", sawRequest, sawCallback)
 	}
 }
