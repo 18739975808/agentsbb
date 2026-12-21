@@ -123,8 +123,15 @@
     roles/error command_result 回执含 elapsed_ms）；
     discussion_cancel v2/v3 解析、按目标轮次/房间/非私聊定位并取消活动流、
     discussion_cancel_ack（cancelled/already_terminal/not_started）。
-    暂未迁移 ACP、opencode serve、权限/提问 pending 交互回灌、
-    指令层行为规范注入与产物上传。
+  - 单聊二次确认交互：permission/question 文本标记解析与剥离、交互卡片登记、
+    5 分钟超时只读态、requester 校验与消费幂等、card_action permission/answer
+    回灌（headless 软确认与选项提问均作为同一会话的新一轮输入续流，并携带原操作
+    描述/原问题与全部选项）；流式路径识别 running 的原生 question/ask_user 工具
+    入参转选择卡片并中止轮次；私聊按 Agent 类型在行为提示中追加操作确认/提问协议
+    （ACP 类仅追加提问协议）。暂未接入 ACP 协议级权限回调（registerPermission
+    protocol 模式）与指令层文件落盘。
+    其余未迁移：ACP、opencode serve、指令层行为规范注入（Codex/opencode 文件）
+    与产物上传。
 - 旧 Go CLI 合并待处理同名命令语义：agent（旧=工作区智能体管理 / 新=按账号启停）、
   login（旧=登录工作区 / 新=刷新设备 IM token）、daemon（旧=工作区任务守护进程 /
   新=设备 supervisor）、update（旧=multica 更新 / 新=agentsbb 自更新）。确定映射

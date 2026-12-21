@@ -99,6 +99,7 @@ type Dispatcher struct {
 	activeRoleRecommend  *activeRoleRecommend
 	answeredRoleIDs      map[string]bool
 	answeredRoleOrder    []string
+	pendingInteractions  map[string]*pendingInteraction
 }
 
 func NewDispatcher(deps DispatcherDeps) *Dispatcher {
@@ -115,8 +116,9 @@ func NewDispatcher(deps DispatcherDeps) *Dispatcher {
 		deps: deps, activeStreams: map[string]*activeStream{},
 		gateNoticeLastSentAt: map[string]int64{}, loggedGateReasons: map[string]bool{},
 		htmlCards: map[string]htmlCardEntry{}, startedAt: deps.Now(),
-		answeredTitleIDs: map[string]bool{},
-		answeredRoleIDs:  map[string]bool{},
+		answeredTitleIDs:    map[string]bool{},
+		answeredRoleIDs:     map[string]bool{},
+		pendingInteractions: map[string]*pendingInteraction{},
 	}
 }
 
@@ -251,7 +253,7 @@ func (d *Dispatcher) handleText(ctx context.Context, msg InboundIMMessage) error
 		sessionKey:       privateSessionKey,
 		opsAgent:         entryAgent,
 		fsRestricted:     fsGate.Restricted,
-		behaviorPrompt:   behaviorPrompt,
+		behaviorPrompt:   behaviorPromptForTurn(behaviorPrompt, d.deps.AgentName),
 		fallback: func(out string) error {
 			return d.deliverAgentReply(ctx, msg.FromUserID, out, entryAgent)
 		},
@@ -389,14 +391,19 @@ func (d *Dispatcher) findHtmlCard(cardID, fromUserID string) (htmlCardEntry, boo
 
 func (d *Dispatcher) handleCardAction(ctx context.Context, msg InboundIMMessage) error {
 	var action struct {
-		CardID string `json:"cardId"`
-		Action struct {
-			Type    string                 `json:"type"`
-			Kind    string                 `json:"kind"`
-			Payload map[string]interface{} `json:"payload"`
-		} `json:"action"`
+		CardID string            `json:"cardId"`
+		Action cardActionPayload `json:"action"`
 	}
-	if json.Unmarshal([]byte(msg.Content), &action) != nil || action.Action.Kind != "html_revise" {
+	if json.Unmarshal([]byte(msg.Content), &action) != nil {
+		return nil
+	}
+	if action.Action.Type == "permission" || action.Action.Type == "answer" {
+		if msg.ConversationType != 1 {
+			return nil
+		}
+		return d.handleInteractionAction(ctx, msg, action.Action)
+	}
+	if action.Action.Kind != "html_revise" {
 		return nil
 	}
 	instruction := ""
@@ -1184,6 +1191,9 @@ func (d *Dispatcher) runStreamedTurn(ctx context.Context, req streamTurnRequest)
 			}
 			return nil
 		}
+		if req.conversationType == 1 {
+			out = d.emitInteractionCardsFromText(ctx, out, req.requesterID, interactionSessionKey(req))
+		}
 		if req.fallback != nil {
 			if err := req.fallback(out); err != nil {
 				d.logf("fallback send failed: %v", err)
@@ -1199,6 +1209,7 @@ func (d *Dispatcher) runStreamedTurn(ctx context.Context, req streamTurnRequest)
 	var snapshot, reasoningSnapshot string
 	var activitySnapshot []activity.Step
 	var timeline []chatstream.TimelineEntry
+	nativeQuestionHandled := false
 	lastSent := d.deps.Now()
 	appendStepIDs := func(steps []activity.Step) {
 		seen := map[string]bool{}
@@ -1232,6 +1243,13 @@ func (d *Dispatcher) runStreamedTurn(ctx context.Context, req streamTurnRequest)
 		if steps != nil {
 			appendStepIDs(steps)
 			activitySnapshot = append([]activity.Step(nil), steps...)
+			if req.conversationType == 1 && !nativeQuestionHandled {
+				if d.handleNativeQuestionActivity(ctx, steps, req.requesterID, interactionSessionKey(req)) {
+					nativeQuestionHandled = true
+					cancel()
+					return
+				}
+			}
 		}
 		textOnly := delta != "" && reasoningDelta == "" && steps == nil
 		interval := 900 * time.Millisecond
@@ -1321,6 +1339,9 @@ func (d *Dispatcher) runStreamedTurn(ctx context.Context, req streamTurnRequest)
 	visibleText := out
 	if visibleText == "" {
 		visibleText = snapshot
+	}
+	if req.conversationType == 1 {
+		visibleText = d.emitInteractionCardsFromText(ctx, visibleText, req.requesterID, interactionSessionKey(req))
 	}
 	terminalSeq := seq
 	emitter.emit(terminalSeq, chatstream.StatusCompleted, visibleText, reasoningSnapshot, "", activitySnapshot, timeline)

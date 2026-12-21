@@ -493,7 +493,9 @@ func TestDispatcherPrivateGateAndFsRestriction(t *testing.T) {
 		t.Fatalf("owner runner calls = %d", h.runner.callCount())
 	}
 	call := h.runner.call(0)
-	if !call.FsRestricted || call.BehaviorPrompt != "行为规则" {
+	if !call.FsRestricted || !strings.HasPrefix(call.BehaviorPrompt, "行为规则") ||
+		!strings.Contains(call.BehaviorPrompt, "[interaction:permission]") ||
+		!strings.Contains(call.BehaviorPrompt, "[interaction:question]") {
 		t.Fatalf("permission fields not passed: %+v", call)
 	}
 
