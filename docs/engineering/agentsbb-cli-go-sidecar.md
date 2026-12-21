@@ -152,8 +152,10 @@
     noInteractiveTools 关闭 question/ask_user、lean/terse 覆写 1.x/2.x build
     提示、lean 关闭选中模型 reasoning、按 agent/lean/terse 独立文件落盘并以
     OPENCODE_CONFIG 注入子进程环境）；your_turn 非私聊轮次向 Agent 传 Terse。
-    其余未迁移：Codex 输出风格段与冷启动自愈、opencode serve、旧 CLI 合并、
-    sidecar 内置打包。
+    Codex 输出风格标记块与旧标记归一、config.toml 慢启动插件（slack /
+    google-calendar）enabled 禁用；qwen settings.json 自动记忆提取器默认关闭
+    兜底（用户显式配置不动）。其余未迁移：opencode serve、旧 CLI 合并、sidecar
+    内置打包。
 - 旧 Go CLI 合并待处理同名命令语义：agent（旧=工作区智能体管理 / 新=按账号启停）、
   login（旧=登录工作区 / 新=刷新设备 IM token）、daemon（旧=工作区任务守护进程 /
   新=设备 supervisor）、update（旧=multica 更新 / 新=agentsbb 自更新）。确定映射

@@ -361,3 +361,136 @@ func TestApplyTurnInstructions(t *testing.T) {
 		t.Fatalf("ops should not write a behavior instruction file: %v", err)
 	}
 }
+
+func TestCodexOutputStyleAndFastStart(t *testing.T) {
+	codexHome := t.TempDir()
+	t.Setenv("CODEX_HOME", codexHome)
+	agentsPath := filepath.Join(codexHome, "AGENTS.md")
+	userExisting := "用户说明\n\n<!-- clawmessenger:output-style:begin -->\n旧风格\n<!-- clawmessenger:output-style:end -->\n\n用户结尾"
+	if err := os.WriteFile(agentsPath, []byte(userExisting), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !ensureCodexOutputStyle() {
+		t.Fatal("expected output style write")
+	}
+	body, err := os.ReadFile(agentsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(body)
+	if !strings.Contains(text, codexOutputStyleBegin) || !strings.Contains(text, "正文只写成品内容") ||
+		!strings.Contains(text, "用户说明") || !strings.Contains(text, "用户结尾") ||
+		strings.Contains(text, "clawmessenger:output-style") || strings.Contains(text, "旧风格") {
+		t.Fatalf("output style file = %q", text)
+	}
+	if ensureCodexOutputStyle() {
+		t.Fatal("identical output style should not rewrite")
+	}
+
+	configPath := filepath.Join(codexHome, "config.toml")
+	config := "[model]\nname = \"x\"\n\n[plugins.\"slack@openai-curated\"]\nenabled = true\ntoken = \"keep\"\n\n[plugins.\"google-calendar@openai-curated\"]\n  enabled = true\n\n[plugins.\"other\"]\nenabled = true\n"
+	if err := os.WriteFile(configPath, []byte(config), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !ensureCodexFastStart() {
+		t.Fatal("expected fast start rewrite")
+	}
+	updated, _ := os.ReadFile(configPath)
+	updatedText := string(updated)
+	if strings.Contains(updatedText, "[plugins.\"slack@openai-curated\"]\nenabled = true") ||
+		strings.Contains(updatedText, "[plugins.\"google-calendar@openai-curated\"]\n  enabled = true") ||
+		!strings.Contains(updatedText, "[plugins.\"slack@openai-curated\"]\nenabled = false\ntoken = \"keep\"") ||
+		!strings.Contains(updatedText, "[plugins.\"other\"]\nenabled = true") {
+		t.Fatalf("config after fast start = %q", updatedText)
+	}
+	if ensureCodexFastStart() {
+		t.Fatal("already disabled plugins should not rewrite")
+	}
+	if err := os.Remove(configPath); err != nil {
+		t.Fatal(err)
+	}
+	if ensureCodexFastStart() {
+		t.Fatal("missing config should be a no-op")
+	}
+
+	crlf := "[plugins.\"slack@openai-curated\"]\r\nenabled = true\r\n\r\n[plugins.\"other\"]\r\nenabled = true\r\n"
+	fixed, changed := disableCodexPluginSections(crlf, []string{"slack@openai-curated"})
+	if !changed || !strings.Contains(fixed, "enabled = false\r\n") ||
+		strings.Contains(fixed, "slack@openai-curated\"]\r\nenabled = true") ||
+		!strings.Contains(fixed, "[plugins.\"other\"]\r\nenabled = true") {
+		t.Fatalf("crlf rewrite = %q changed=%v", fixed, changed)
+	}
+}
+
+func TestQwenFastStart(t *testing.T) {
+	qwenHome := t.TempDir()
+	t.Setenv("QWEN_HOME", qwenHome)
+	settingsPath := filepath.Join(qwenHome, "settings.json")
+	if err := os.WriteFile(settingsPath, []byte(`{"theme":"dark","memory":{"other":1}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !ensureQwenFastStart() {
+		t.Fatal("expected qwen settings rewrite")
+	}
+	var settings map[string]interface{}
+	raw, _ := os.ReadFile(settingsPath)
+	if err := json.Unmarshal(raw, &settings); err != nil {
+		t.Fatal(err)
+	}
+	memory := settings["memory"].(map[string]interface{})
+	if settings["theme"] != "dark" || memory["enableManagedAutoMemory"] != false || memory["other"] != float64(1) {
+		t.Fatalf("settings = %+v", settings)
+	}
+	if ensureQwenFastStart() {
+		t.Fatal("explicit key should stop further writes")
+	}
+	if err := os.WriteFile(settingsPath, []byte(`{"memory":{"enableManagedAutoMemory":true}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if ensureQwenFastStart() {
+		t.Fatal("explicit true must be preserved")
+	}
+	preserved, _ := os.ReadFile(settingsPath)
+	if !strings.Contains(string(preserved), `"enableManagedAutoMemory":true`) {
+		t.Fatalf("explicit value changed: %s", preserved)
+	}
+	if err := os.WriteFile(settingsPath, []byte("{broken"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if ensureQwenFastStart() {
+		t.Fatal("broken settings should be ignored")
+	}
+	if err := os.Remove(settingsPath); err != nil {
+		t.Fatal(err)
+	}
+	if ensureQwenFastStart() {
+		t.Fatal("missing settings should be ignored")
+	}
+}
+
+func TestApplyTurnInstructionsRunsCodexAndQwenMaintenance(t *testing.T) {
+	codexHome := t.TempDir()
+	qwenHome := t.TempDir()
+	t.Setenv("CODEX_HOME", codexHome)
+	t.Setenv("QWEN_HOME", qwenHome)
+	if err := os.WriteFile(filepath.Join(codexHome, "config.toml"), []byte("[plugins.\"slack@openai-curated\"]\nenabled = true\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(`{"memory":{}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	applyTurnInstructions(TurnOptions{AgentName: "codex"})
+	agents, err := os.ReadFile(filepath.Join(codexHome, "AGENTS.md"))
+	if err != nil || !strings.Contains(string(agents), codexOutputStyleBegin) {
+		t.Fatalf("codex output style missing: %q %v", agents, err)
+	}
+	config, _ := os.ReadFile(filepath.Join(codexHome, "config.toml"))
+	if !strings.Contains(string(config), "enabled = false") {
+		t.Fatalf("codex fast start not applied: %q", config)
+	}
+	applyTurnInstructions(TurnOptions{AgentName: "qwen"})
+	qwenRaw, _ := os.ReadFile(filepath.Join(qwenHome, "settings.json"))
+	if !strings.Contains(string(qwenRaw), `"enableManagedAutoMemory": false`) {
+		t.Fatalf("qwen fast start not applied: %q", qwenRaw)
+	}
+}
