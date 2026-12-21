@@ -70,6 +70,11 @@
   - runtime：SessionQueue 同会话串行/跨会话并行、队列深度与 busy 丢弃、
     onDropped 撤销、panic 恢复；会话形态/会话键/运维轮判定；
     ConnectTransport 取 appKey、空 token 刷新与连接失败刷新重试一次。
+  - 入站消息循环与快速通道：own-message 防自回环、messageUId 重放去重、
+    成功派发后才记账；模型目录/默认模型/运行时探活与恢复/角色推荐/chat_stop
+    绕过会话队列，chat_stop 撤销同会话排队消息；队列满回 agent_busy failed 帧、
+    排队被撤销回 cancelled 帧；协议请求解析（model catalog、default model、
+    runtime recovery 严格字段白名单）与新开会话指令识别。
 - 旧 Go CLI 合并待处理同名命令语义：agent（旧=工作区智能体管理 / 新=按账号启停）、
   login（旧=登录工作区 / 新=刷新设备 IM token）、daemon（旧=工作区任务守护进程 /
   新=设备 supervisor）、update（旧=multica 更新 / 新=agentsbb 自更新）。确定映射

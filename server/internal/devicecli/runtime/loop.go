@@ -1,0 +1,232 @@
+package runtime
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/multica-ai/multica/server/internal/devicecli/chatstream"
+	"github.com/multica-ai/multica/server/internal/devicecli/protocol"
+	"github.com/multica-ai/multica/server/internal/devicecli/stores"
+)
+
+type InboundIMMessage struct {
+	ObjectName       string
+	FromUserID       string
+	ToUserID         string
+	TargetID         string
+	ConversationType int
+	Content          string
+	MessageUID       string
+}
+
+type LoopTransport interface {
+	Messages() <-chan InboundIMMessage
+	SelfUserID() string
+	SendMessage(ctx context.Context, toUserID, objectName, content string) error
+	SendMessageTo(ctx context.Context, conversationType int, targetID, objectName, content string) error
+}
+
+type LoopDispatcher interface {
+	Handle(ctx context.Context, msg InboundIMMessage) error
+	HandleRuntimeRecovery(ctx context.Context, msg InboundIMMessage, req *RuntimeRecoveryRequest) error
+}
+
+type LoopOptions struct {
+	Transport         LoopTransport
+	Dispatcher        LoopDispatcher
+	ProcessedUIDsPath string
+	Dedupe            *stores.InboundReplayDedupe
+	Logf              func(format string, args ...interface{})
+	Now               func() time.Time
+}
+
+// Loop consumes inbound RongCloud messages, applies loop/replay guards,
+// fast-path routing and per-conversation queueing, and accounts dispatched
+// UIDs only after successful handling.
+type Loop struct {
+	opts   LoopOptions
+	dedupe *stores.InboundReplayDedupe
+	queue  *SessionQueue
+
+	logMu   sync.Mutex
+	asyncWG sync.WaitGroup
+}
+
+func NewLoop(opts LoopOptions) *Loop {
+	if opts.Now == nil {
+		opts.Now = time.Now
+	}
+	dedupe := opts.Dedupe
+	if dedupe == nil {
+		dedupe = stores.NewInboundReplayDedupe(stores.InboundReplayDedupeOpts{Path: opts.ProcessedUIDsPath})
+	}
+	l := &Loop{opts: opts, dedupe: dedupe}
+	l.queue = NewSessionQueue(SessionQueueOpts{
+		ConcurrencyPerConversation: 1,
+		QueueDepth:                 1,
+		OnError: func(err interface{}) {
+			l.logf("queued task failed: %v", err)
+		},
+	})
+	return l
+}
+
+func (l *Loop) logf(format string, args ...interface{}) {
+	if l.opts.Logf == nil {
+		return
+	}
+	l.logMu.Lock()
+	defer l.logMu.Unlock()
+	l.opts.Logf(format, args...)
+}
+
+func (l *Loop) selfUserID() string {
+	if l.opts.Transport == nil {
+		return ""
+	}
+	return l.opts.Transport.SelfUserID()
+}
+
+func (l *Loop) Run(ctx context.Context) error {
+	if l.opts.Transport == nil || l.opts.Dispatcher == nil {
+		return errors.New("runtime: Transport and Dispatcher are required")
+	}
+	defer l.dedupe.Flush()
+	inbound := l.opts.Transport.Messages()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case msg, ok := <-inbound:
+			if !ok {
+				return nil
+			}
+			l.HandleMessage(ctx, msg)
+		}
+	}
+}
+
+func (l *Loop) HandleMessage(ctx context.Context, msg InboundIMMessage) {
+	l.logf("im in: type=%s from=%s conv=%d", msg.ObjectName, msg.FromUserID, msg.ConversationType)
+	if self := l.selfUserID(); self != "" && msg.FromUserID == self {
+		l.logf("im in: dropping own message (loop guard)")
+		return
+	}
+	if l.dedupe.IsDuplicate(msg.MessageUID) {
+		l.logf("im in: dropping replayed message uid=%s", msg.MessageUID)
+		return
+	}
+	key := ConversationKeyOf(msg.ConversationType, msg.TargetID)
+	if msg.ObjectName == "command" {
+		if ParseModelCatalogRequest(msg.Content) != nil {
+			l.dispatchFast(ctx, msg, "dispatch failed", false, nil)
+			return
+		}
+		if ParseAgentDefaultModelRequest(msg.Content) != nil {
+			l.dispatchFast(ctx, msg, "dispatch failed", false, nil)
+			return
+		}
+		if req := ParseRuntimeRecoveryRequest(msg.Content); req != nil {
+			l.dispatchFast(ctx, msg, "runtime recovery failed", true, req)
+			return
+		}
+		if cmd := protocol.DecodeCommandContent(msg.Content); cmd != nil &&
+			cmd.Service == "discussion" && cmd.Action == RoleRecommendAction {
+			l.dispatchFast(ctx, msg, "role recommend failed", false, nil)
+			return
+		}
+	}
+	if msg.ObjectName == "chat_stop" {
+		dropped := l.queue.DropWaiting(key)
+		if dropped > 0 {
+			l.logf("chat_stop: dropped %d queued message(s) for %s", dropped, key)
+		}
+		l.dispatchFast(ctx, msg, "dispatch failed", false, nil)
+		return
+	}
+	accepted := l.queue.Enqueue(key, func() {
+		if err := l.opts.Dispatcher.Handle(ctx, msg); err != nil {
+			l.logf("dispatch failed: %v", err)
+			return
+		}
+		l.dedupe.MarkProcessed(msg.MessageUID)
+	}, func() {
+		l.sendDropNotice(ctx, msg, chatstream.StatusCancelled, "")
+	})
+	if !accepted {
+		l.sendDropNotice(ctx, msg, chatstream.StatusFailed, "agent_busy")
+	}
+}
+
+func (l *Loop) dispatchFast(ctx context.Context, msg InboundIMMessage, errorLabel string, recovery bool, req *RuntimeRecoveryRequest) {
+	l.asyncWG.Add(1)
+	go func() {
+		defer l.asyncWG.Done()
+		var err error
+		if recovery {
+			err = l.opts.Dispatcher.HandleRuntimeRecovery(ctx, msg, req)
+		} else {
+			err = l.opts.Dispatcher.Handle(ctx, msg)
+		}
+		if err != nil {
+			l.logf("%s: %v", errorLabel, err)
+			return
+		}
+		l.dedupe.MarkProcessed(msg.MessageUID)
+	}()
+}
+
+func (l *Loop) sendDropNotice(ctx context.Context, msg InboundIMMessage, status chatstream.Status, errorCode string) {
+	if msg.ConversationType != 1 {
+		return
+	}
+	self := l.selfUserID()
+	if self == "" {
+		return
+	}
+	requestMessageID := msg.MessageUID
+	if requestMessageID == "" {
+		requestMessageID = fmt.Sprintf("req-%d", l.opts.Now().UnixMilli())
+	}
+	suffix := "stopped"
+	if status == chatstream.StatusFailed {
+		suffix = "busy"
+	}
+	frame, err := chatstream.BuildFrame(chatstream.FrameInput{
+		StreamID:         "stream-" + requestMessageID + "-" + suffix,
+		RequestMessageID: requestMessageID,
+		RequesterID:      msg.FromUserID,
+		NodeID:           self,
+		ConversationType: 1,
+		ConversationID:   msg.FromUserID,
+		Seq:              0,
+		Status:           status,
+		Text:             "",
+		ErrorCode:        errorCode,
+	})
+	if err != nil {
+		return
+	}
+	l.asyncWG.Add(1)
+	go func() {
+		defer l.asyncWG.Done()
+		_ = l.opts.Transport.SendMessage(ctx, msg.FromUserID, "chat_stream", frame)
+	}()
+}
+
+// Idle waits until queue work and fire-and-forget dispatches/notices finish.
+func (l *Loop) Idle() {
+	l.queue.Idle()
+	l.asyncWG.Wait()
+}
+
+func (l *Loop) Flush() {
+	l.dedupe.Flush()
+}
+
+func (l *Loop) Dedupe() *stores.InboundReplayDedupe {
+	return l.dedupe
+}
