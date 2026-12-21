@@ -45,6 +45,18 @@
   systemd user/system unit（WorkingDirectory 裸写、Restart=always）+ enable --now /
   disable --now；macOS LaunchAgent plist（launchctl load/unload）；status 读取真实
   autostart 状态。暂未迁移 Windows 自启 VBS 的崩溃自愈块与旧品牌自启项清理。
+- supervisor 运行时（run 无 --agent 模式）：
+  - 自动 best-effort 绑定 ops，拉取设备节点与控制快照后再拉起子进程；首次拉取不携带
+    observed，避免启动瞬间把未探测的 agent 误报为 missing。
+  - 按绑定节点派生 run --agent 子进程，支持 --model、机器级 ops 的 --ops-agents、
+    每 Agent 运维子进程的 ops@<rc> 键与 --ops-suffix / AGENTSBB_OPS_SCOPE。
+  - 每 10s 轮询 /api/claw/device/control 收敛启动/停止/单 Agent 重启（版本号变化），
+    忽略未知动作、轮询失败不改状态；控制回执包含 running/starting/failed/stopped/missing。
+  - 子进程崩溃退避 1s→2s→4s→8s→16s，连续失败 5 次后进入 5 分钟慢通道，健康运行 60s
+    后重置退避；退出/停止时清理定时器、停止子进程并释放状态文件。
+  - 单例保护：supervisor.pid/state 检查 + 127.0.0.1:41307 TCP 租约锁（AGENTSBB_ALLOW_DUPLICATE_SUPERVISOR
+    可显式放行），锁文件写 supervisor.lock 供 stop/status 发现孤儿进程。
+  - run --agent 单 Agent 运行循环仍待下一阶段迁移（当前返回明确错误）。
 - 旧 Go CLI 合并待处理同名命令语义：agent（旧=工作区智能体管理 / 新=按账号启停）、
   login（旧=登录工作区 / 新=刷新设备 IM token）、daemon（旧=工作区任务守护进程 /
   新=设备 supervisor）、update（旧=multica 更新 / 新=agentsbb 自更新）。确定映射

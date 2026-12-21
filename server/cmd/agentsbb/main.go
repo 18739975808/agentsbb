@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"syscall"
@@ -26,6 +27,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/devicecli/daemon"
 	"github.com/multica-ai/multica/server/internal/devicecli/rongcloudbridge"
 	"github.com/multica-ai/multica/server/internal/devicecli/state"
+	"github.com/multica-ai/multica/server/internal/devicecli/supervisor"
 )
 
 var version = "dev"
@@ -46,6 +48,17 @@ func platformName() string {
 	default:
 		return runtime.GOOS
 	}
+}
+
+func platformTag() string {
+	arch := runtime.GOARCH
+	switch arch {
+	case "amd64":
+		arch = "x64"
+	case "386":
+		arch = "ia32"
+	}
+	return platformName() + "-" + arch
 }
 
 func pairIdempotencyKey(ticket, machineID string) string {
@@ -566,11 +579,16 @@ func main() {
 
 	runCmd := &cobra.Command{
 		Use:           "run",
-		Short:         "Connect to RongCloud IM and dispatch agent turns",
+		Short:         "Connect to RongCloud IM and dispatch agent turns (without --agent, supervise all bound agents)",
 		SilenceUsage:  true,
 		SilenceErrors: true,
-		RunE: func(_ *cobra.Command, _ []string) error {
-			return fmt.Errorf("run runtime is not migrated yet in this Go build; use the existing CLI for now")
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			agentName, _ := cmd.Flags().GetString("agent")
+			if strings.TrimSpace(agentName) != "" {
+				return fmt.Errorf("run --agent runtime is not migrated yet in this Go build; use the existing CLI for now")
+			}
+			model, _ := cmd.Flags().GetString("model")
+			return runSupervisorCommand(cmd, model)
 		},
 	}
 	runCmd.Flags().String("agent", "", "agent CLI name; must be discoverable on PATH")
@@ -602,4 +620,110 @@ func loadDeviceCredentials() (*state.StoredCredentials, error) {
 		}
 	}
 	return state.DefaultKeystore().Load()
+}
+
+func allowDuplicateSupervisor() bool {
+	for _, key := range []string{"AGENTSBB_ALLOW_DUPLICATE_SUPERVISOR", "CLAWMESSENGER_ALLOW_DUPLICATE_SUPERVISOR"} {
+		switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+		case "1", "true", "yes", "on":
+			return true
+		}
+	}
+	return false
+}
+
+func runSupervisorCommand(cmd *cobra.Command, model string) error {
+	creds, err := loadDeviceCredentials()
+	if err != nil {
+		return err
+	}
+	if creds == nil {
+		return fmt.Errorf("no credentials; run agentsbb register or pair first")
+	}
+	if creds.CredentialID == "" || creds.DeviceSecret == "" {
+		return fmt.Errorf("no machine device credential; run agentsbb pair on this device first")
+	}
+	paths := daemon.DefaultPaths()
+	var lock *daemon.SupervisorLock
+	if !allowDuplicateSupervisor() {
+		if running := daemon.FindLiveSupervisor(paths); running != nil && running.PID != os.Getpid() {
+			agentList := ""
+			if running.State != nil && len(running.State.Agents) > 0 {
+				agentList = ", agents: " + strings.Join(running.State.Agents, ", ")
+			}
+			fmt.Fprintf(cmd.OutOrStdout(),
+				"another agentsbb supervisor is already running (PID %d%s).\n"+
+					"refusing to start a second one: both would log in as the same RongCloud nodes, so the\n"+
+					"device would flip online/offline and every private message would be answered twice.\n\n"+
+					"  stop it       : agentsbb stop\n"+
+					"  or restart it : agentsbb restart\n"+
+					"  start anyway  : set AGENTSBB_ALLOW_DUPLICATE_SUPERVISOR=1\n",
+				running.PID, agentList)
+			return fmt.Errorf("another agentsbb supervisor is already running (PID %d)", running.PID)
+		}
+		lock, err = daemon.AcquireSupervisorLock(paths, daemon.SupervisorLockPort)
+		if err != nil {
+			orphan := daemon.ReadPID(paths.LockFile)
+			who := ""
+			if orphan > 0 && daemon.ProcessAlive(orphan) {
+				who = fmt.Sprintf(" (PID %d)", orphan)
+			}
+			fmt.Fprintf(cmd.OutOrStdout(),
+				"another agentsbb supervisor is already running%s (singleton lock held, no live pid file —\n"+
+					"an orphaned supervisor from an earlier start is still alive). Refusing a second one: both\n"+
+					"would log in as the same RongCloud nodes and answer every private message twice.\n\n"+
+					"  stop it       : agentsbb stop\n"+
+					"  start anyway  : set AGENTSBB_ALLOW_DUPLICATE_SUPERVISOR=1\n"+
+					"  lock error    : %v\n",
+				who, err)
+			return fmt.Errorf("another agentsbb supervisor holds the singleton lock")
+		}
+		defer lock.Release()
+	}
+
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	cwd, _ := os.Getwd()
+	normalizedServer := normalizeServer(creds.ServerURL)
+	client := deviceapi.New(normalizedServer)
+	stateWritten := false
+	clearOwnState := func() {
+		if current := daemon.ReadState(paths); current == nil || current.PID == os.Getpid() {
+			daemon.ClearState(paths)
+		}
+	}
+	sup := supervisor.New(supervisor.Options{
+		NodeID:       creds.NodeID,
+		CredentialID: creds.CredentialID,
+		DeviceSecret: creds.DeviceSecret,
+		ServerURL:    normalizedServer,
+		Version:      version,
+		Platform:     platformTag(),
+		Hostname:     hostnameOrUnknown(),
+		InstallDir:   filepath.Dir(exe),
+		Model:        model,
+		API:          client,
+		Spawn:        supervisor.ExecSpawner(exe),
+		Stdout:       cmd.OutOrStdout(),
+		Stderr:       cmd.ErrOrStderr(),
+		OnStarted: func(agentKeys []string) {
+			stateWritten = true
+			if err := daemon.WriteState(paths, daemon.SupervisorState{
+				PID: os.Getpid(), StartedAt: time.Now().UnixMilli(), ExecPath: exe, Cwd: cwd,
+				Model: model, Agents: agentKeys, Version: version,
+			}); err != nil {
+				fmt.Fprintf(cmd.ErrOrStderr(), "supervisor: could not record runtime state: %v\n", err)
+			}
+		},
+		OnStopped: clearOwnState,
+	})
+	ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	runErr := sup.Run(ctx)
+	if !stateWritten {
+		clearOwnState()
+	}
+	return runErr
 }
