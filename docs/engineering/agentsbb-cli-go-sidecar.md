@@ -154,8 +154,17 @@
     OPENCODE_CONFIG 注入子进程环境）；your_turn 非私聊轮次向 Agent 传 Terse。
     Codex 输出风格标记块与旧标记归一、config.toml 慢启动插件（slack /
     google-calendar）enabled 禁用；qwen settings.json 自动记忆提取器默认关闭
-    兜底（用户显式配置不动）。其余未迁移：opencode serve、旧 CLI 合并、sidecar
-    内置打包。
+    兜底（用户显式配置不动）。其余未迁移：旧 CLI 合并、sidecar 内置打包。
+  - opencode serve 回合：1.x 走 POST /session → GET /event SSE → POST /message，
+    处理 part.delta 暂存/刷新（80 条或 2s 兜底）、part.updated、工具步骤、
+    session.idle/error，收尾 120ms 最小/800ms 空闲窗口与权威正文/用量提取；
+    2.x 走 /api/* Basic 鉴权（opencode:<password>）：/api/session、/api/event、
+    /api/session/{id}/prompt，处理 session.text.delta/reasoning.delta、tool.*、
+    message.part.updated、step.failed、execution.* 终态与 300ms 尾帧，断流/超时/
+    溢出/失败分类与 abort/interrupt 清理；进程侧串行闸门（execPath|identity）、
+    serve env 派生配置、启动解析监听 URL 与 1200ms 密码宽限 + /api/event 401
+    探测 v2、25s 启动超时、优雅停止杀进程树；启动失败按 IsServeStartupFailure
+    回退 headless/run，prompt 发出后的失败不重跑。
 - 旧 Go CLI 合并待处理同名命令语义：agent（旧=工作区智能体管理 / 新=按账号启停）、
   login（旧=登录工作区 / 新=刷新设备 IM token）、daemon（旧=工作区任务守护进程 /
   新=设备 supervisor）、update（旧=multica 更新 / 新=agentsbb 自更新）。确定映射

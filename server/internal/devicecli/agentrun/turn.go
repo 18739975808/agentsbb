@@ -150,6 +150,22 @@ func runAgentTurn(ctx context.Context, opts TurnOptions, headless func(context.C
 		}
 		return "", err
 	}
+	if opts.AgentName == "opencode" && OpencodeServerEnabled() &&
+		len(BuildAgentArgs("opencode", opts.Prompt, opts.Model, opts.SessionKey, &ArgvContext{
+			ResumeSessionID: opts.ResumeSessionID, CWD: opts.Cwd, FsRestricted: opts.FsRestricted,
+		})) > 0 {
+		out, err := runOpenCodeServerTurn(ctx, opts)
+		if err == nil {
+			return out, nil
+		}
+		if IsServeStartupFailure(err) {
+			if opts.Logf != nil {
+				opts.Logf("opencode serve 不可用，回退到 run --format json：%v", err)
+			}
+			return headless(ctx, opts)
+		}
+		return "", err
+	}
 	return headless(ctx, opts)
 }
 
