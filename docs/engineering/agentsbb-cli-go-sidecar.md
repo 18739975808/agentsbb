@@ -154,7 +154,9 @@
     OPENCODE_CONFIG 注入子进程环境）；your_turn 非私聊轮次向 Agent 传 Terse。
     Codex 输出风格标记块与旧标记归一、config.toml 慢启动插件（slack /
     google-calendar）enabled 禁用；qwen settings.json 自动记忆提取器默认关闭
-    兜底（用户显式配置不动）。
+    兜底（用户显式配置不动）；supervisor 权限快照签名变化时调用
+    SyncAgentPermissionConfig 预生成/更新 opencode 派生配置（保留既有 behavior
+    文件，full-config/用户自管 OPENCODE_CONFIG 跳过）。
   - opencode serve 回合：1.x 走 POST /session → GET /event SSE → POST /message，
     处理 part.delta 暂存/刷新（80 条或 2s 兜底）、part.updated、工具步骤、
     session.idle/error，收尾 120ms 最小/800ms 空闲窗口与权威正文/用量提取；

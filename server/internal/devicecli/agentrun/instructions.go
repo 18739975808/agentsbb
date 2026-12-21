@@ -697,6 +697,29 @@ func ensureDeviceOpencodeConfig(env []string, input deviceOpencodeConfigInput) s
 	return target
 }
 
+// SyncAgentPermissionConfig recomputes the derived opencode config when the
+// permission snapshot changes (supervisor poll path). BehaviorPrompt is left
+// untouched: private-turn behavior files are managed at turn time.
+func SyncAgentPermissionConfig(agentName string, fsRestricted bool) string {
+	if agentName != "opencode" {
+		return ""
+	}
+	env := os.Environ()
+	fullRaw := envLookup(env, "AGENTSBB_OPENCODE_FULL_CONFIG")
+	if fullRaw == "" {
+		fullRaw = envLookup(env, "CLAWMESSENGER_OPENCODE_FULL_CONFIG")
+	}
+	if envFlagSet(fullRaw) ||
+		envLookup(env, "OPENCODE_CONFIG") != "" ||
+		envLookup(env, "AGENTSBB_OPENCODE_CONFIG") != "" ||
+		envLookup(env, "CLAWMESSENGER_OPENCODE_CONFIG") != "" {
+		return ""
+	}
+	return ensureDeviceOpencodeConfig(env, deviceOpencodeConfigInput{
+		AgentName: agentName, FsRestricted: fsRestricted,
+	})
+}
+
 // applyTurnInstructions performs the per-turn instruction-layer updates and
 // returns the environment for the spawned agent (nil keeps inheritance).
 func applyTurnInstructions(opts TurnOptions) []string {

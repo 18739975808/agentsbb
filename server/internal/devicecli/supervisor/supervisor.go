@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/multica-ai/multica/server/internal/devicecli/agentrun"
 	"github.com/multica-ai/multica/server/internal/devicecli/agents"
 	deviceapi "github.com/multica-ai/multica/server/internal/devicecli/api"
 	"github.com/multica-ai/multica/server/internal/devicecli/permissions"
@@ -466,6 +467,20 @@ func (s *Supervisor) applyPermissionSnapshot(control deviceapi.DeviceControlSnap
 		return
 	}
 	s.permissionSignature = signature
+	agentsToSync := append([]string(nil), s.bound...)
+	if len(agentsToSync) == 0 {
+		for _, entry := range merged.Agents {
+			if entry.Agent != "" {
+				agentsToSync = append(agentsToSync, entry.Agent)
+			}
+		}
+	}
+	restriction := permissions.FsRestrictionFor(&merged, "opencode")
+	for _, agentName := range agentsToSync {
+		if path := agentrun.SyncAgentPermissionConfig(agentName, restriction.Restricted); path != "" {
+			s.logf("supervisor: synced opencode config %s (fsRestricted=%v)\n", path, restriction.Restricted)
+		}
+	}
 }
 
 func (s *Supervisor) applyControlStatesLocked(desired map[string]controlIntent) {

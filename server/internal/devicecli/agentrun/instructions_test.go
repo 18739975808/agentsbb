@@ -494,3 +494,59 @@ func TestApplyTurnInstructionsRunsCodexAndQwenMaintenance(t *testing.T) {
 		t.Fatalf("qwen fast start not applied: %q", qwenRaw)
 	}
 }
+
+func TestSyncAgentPermissionConfig(t *testing.T) {
+	stateDir := t.TempDir()
+	xdg := t.TempDir()
+	t.Setenv("AGENTSBB_HOME", stateDir)
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", t.TempDir())
+	t.Setenv("OPENCODE_CONFIG", "")
+	t.Setenv("AGENTSBB_OPENCODE_CONFIG", "")
+	t.Setenv("CLAWMESSENGER_OPENCODE_CONFIG", "")
+	t.Setenv("AGENTSBB_OPENCODE_FULL_CONFIG", "")
+	t.Setenv("CLAWMESSENGER_OPENCODE_FULL_CONFIG", "")
+	if err := os.MkdirAll(filepath.Join(xdg, "opencode"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(xdg, "opencode", "opencode.json"), []byte(`{"model":"quukk/glm-5.2"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(stateDir, "opencode-device-opencode.json")
+	if path := SyncAgentPermissionConfig("opencode", true); path != target {
+		t.Fatalf("sync restricted path = %q, want %q", path, target)
+	}
+	raw, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := decodeBuiltConfig(t, string(raw))
+	permission := config["permission"].(map[string]interface{})
+	if permission["read"] != "deny" || permission["bash"] != "deny" {
+		t.Fatalf("restricted config = %+v", config)
+	}
+	if _, hasInstructions := config["instructions"]; hasInstructions {
+		t.Fatalf("sync must preserve behavior file untouched: %+v", config)
+	}
+	if path := SyncAgentPermissionConfig("opencode", false); path != target {
+		t.Fatalf("sync unrestricted path = %q", path)
+	}
+	raw, _ = os.ReadFile(target)
+	config = decodeBuiltConfig(t, string(raw))
+	if _, hasPermission := config["permission"]; hasPermission {
+		t.Fatalf("unrestricted config kept deny keys: %+v", config)
+	}
+	if path := SyncAgentPermissionConfig("claude", true); path != "" {
+		t.Fatalf("non-opencode sync = %q", path)
+	}
+	t.Setenv("AGENTSBB_OPENCODE_FULL_CONFIG", "1")
+	if path := SyncAgentPermissionConfig("opencode", true); path != "" {
+		t.Fatalf("full config should skip sync: %q", path)
+	}
+	t.Setenv("AGENTSBB_OPENCODE_FULL_CONFIG", "0")
+	t.Setenv("OPENCODE_CONFIG", "/user/opencode.json")
+	if path := SyncAgentPermissionConfig("opencode", true); path != "" {
+		t.Fatalf("user-managed config should skip sync: %q", path)
+	}
+}
