@@ -90,16 +90,17 @@ type AgentCredential struct {
 }
 
 type AgentControlState struct {
-	Agent           string `json:"agent"`
-	NodeID          string `json:"nodeId"`
-	DesiredState    string `json:"desiredState"`
-	Version         int    `json:"version"`
-	AllowPrivate    *bool  `json:"allowPrivate,omitempty"`
-	AllowGroup      *bool  `json:"allowGroup,omitempty"`
-	AllowDiscussion *bool  `json:"allowDiscussion,omitempty"`
-	AllowChatroom   *bool  `json:"allowChatroom,omitempty"`
-	AllowFs         *bool  `json:"allowFs,omitempty"`
-	BehaviorPrompt  string `json:"behaviorPrompt,omitempty"`
+	Agent           string  `json:"agent"`
+	NodeID          string  `json:"nodeId"`
+	DesiredState    string  `json:"desiredState"`
+	Version         int     `json:"version"`
+	AllowPrivate    *bool   `json:"allowPrivate,omitempty"`
+	AllowGroup      *bool   `json:"allowGroup,omitempty"`
+	AllowDiscussion *bool   `json:"allowDiscussion,omitempty"`
+	AllowChatroom   *bool   `json:"allowChatroom,omitempty"`
+	AllowFs         *bool   `json:"allowFs,omitempty"`
+	BehaviorPrompt  string  `json:"behaviorPrompt,omitempty"`
+	WorkDir         *string `json:"workDir,omitempty"`
 }
 
 type ObservedAgentState struct {
@@ -422,6 +423,16 @@ func (c *Client) FetchDeviceNodes(ctx context.Context, nodeID, credentialID, sec
 func (c *Client) BindDeviceAgents(ctx context.Context, nodeID, credentialID, secret string, agents []string) error {
 	_, err := c.do(ctx, http.MethodPost, "/api/claw/device/bind-agents", map[string]interface{}{
 		"nodeId": nodeID, "credentialId": credentialID, "secret": secret, "agents": agents,
+	})
+	return err
+}
+
+// PreinstallDeviceAgents binds virtual agents that have no executable on PATH
+// (for example superwagie) with the server's preinstall flag.
+func (c *Client) PreinstallDeviceAgents(ctx context.Context, nodeID, credentialID, secret string, agents []string) error {
+	_, err := c.do(ctx, http.MethodPost, "/api/claw/device/bind-agents", map[string]interface{}{
+		"nodeId": nodeID, "credentialId": credentialID, "secret": secret,
+		"agents": agents, "preinstall": true,
 	})
 	return err
 }

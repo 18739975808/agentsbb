@@ -58,11 +58,17 @@ func BuildAgentArgs(name, prompt, model, sessionKey string, ctx *ArgvContext) []
 		args = appendIf(args, resumeID != "", "--resume", resumeID)
 		return append(args, BuildModelArgs("claude", model)...)
 	case "codex":
-		sandbox := "workspace-write"
+		args := []string{"exec"}
 		if fsRestricted {
-			sandbox = "read-only"
+			args = append(args, "--sandbox", "read-only")
+		} else if cwd != "" {
+			// Configured workDir: confine writes to that directory. Windows
+			// needs the elevated sandbox backend selected explicitly.
+			args = append(args, "--sandbox", "workspace-write", "-c", `windows.sandbox="elevated"`)
+		} else {
+			// No configured workDir keeps the historical unrestricted behaviour.
+			args = append(args, "--sandbox", "danger-full-access")
 		}
-		args := []string{"exec", "--sandbox", sandbox}
 		args = appendIf(args, cwd != "", "--cd", cwd)
 		if resumeID != "" {
 			args = append(args, "resume", resumeID, prompt)

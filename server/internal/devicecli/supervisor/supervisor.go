@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -30,11 +31,13 @@ const (
 	HealthyUptime        = 60 * time.Second
 	DefaultControlPoll   = 10 * time.Second
 	opsAgentName         = "ops"
+	superWagieAgentName  = "superwagie"
 )
 
 type API interface {
 	FetchDeviceNodes(ctx context.Context, nodeID, credentialID, secret string) ([]deviceapi.AgentCredential, error)
 	BindDeviceAgents(ctx context.Context, nodeID, credentialID, secret string, agents []string) error
+	PreinstallDeviceAgents(ctx context.Context, nodeID, credentialID, secret string, agents []string) error
 	FetchDeviceControl(ctx context.Context, nodeID, credentialID, secret string, report deviceapi.DeviceControlReport) (deviceapi.DeviceControlSnapshot, error)
 	ReportDeviceUpgrade(ctx context.Context, nodeID, credentialID, secret string, report deviceapi.DeviceUpgradeReport) error
 }
@@ -261,6 +264,14 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	if err := s.opts.API.BindDeviceAgents(ctx, s.opts.NodeID, s.opts.CredentialID, s.opts.DeviceSecret, []string{opsAgentName}); err != nil {
 		s.logf("ops auto-bind failed: %v\n", err)
 	}
+	// Preinstall the virtual superwagie agent so it appears in the C-side app
+	// conversation list. Opt out with SUPERWAGIE_PREINSTALL=0; failures are
+	// non-fatal and must never block the other agents.
+	if strings.TrimSpace(os.Getenv("SUPERWAGIE_PREINSTALL")) != "0" {
+		if err := s.opts.API.PreinstallDeviceAgents(ctx, s.opts.NodeID, s.opts.CredentialID, s.opts.DeviceSecret, []string{superWagieAgentName}); err != nil {
+			s.logf("superwagie preinstall failed: %v\n", err)
+		}
+	}
 	nodes, err := s.opts.API.FetchDeviceNodes(ctx, s.opts.NodeID, s.opts.CredentialID, s.opts.DeviceSecret)
 	if err != nil {
 		return err
@@ -300,7 +311,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 		if node.Agent == "" {
 			continue
 		}
-		if node.Agent != opsAgentName && !found[node.Agent] {
+		if node.Agent != opsAgentName && node.Agent != superWagieAgentName && !found[node.Agent] {
 			s.logf("agent CLI %s not found on PATH; skipping\n", node.Agent)
 			continue
 		}

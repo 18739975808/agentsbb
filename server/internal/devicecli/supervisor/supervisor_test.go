@@ -68,21 +68,29 @@ func (c *fakeChild) Stop() error {
 }
 
 type fakeAPI struct {
-	mu         sync.Mutex
-	bindCalls  [][]string
-	nodes      []deviceapi.AgentCredential
-	snapshot   deviceapi.DeviceControlSnapshot
-	pollErr    error
-	reports    []deviceapi.DeviceControlReport
-	upgrades   []deviceapi.DeviceUpgradeReport
-	upgradeErr error
-	pollCount  int
+	mu              sync.Mutex
+	bindCalls       [][]string
+	preinstallCalls [][]string
+	nodes           []deviceapi.AgentCredential
+	snapshot        deviceapi.DeviceControlSnapshot
+	pollErr         error
+	reports         []deviceapi.DeviceControlReport
+	upgrades        []deviceapi.DeviceUpgradeReport
+	upgradeErr      error
+	pollCount       int
 }
 
 func (f *fakeAPI) BindDeviceAgents(_ context.Context, _, _, _ string, list []string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.bindCalls = append(f.bindCalls, append([]string(nil), list...))
+	return nil
+}
+
+func (f *fakeAPI) PreinstallDeviceAgents(_ context.Context, _, _, _ string, list []string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.preinstallCalls = append(f.preinstallCalls, append([]string(nil), list...))
 	return nil
 }
 
@@ -466,6 +474,37 @@ func TestRunSpawnsBoundAgentsAndPerAgentOps(t *testing.T) {
 		if rec.child.stopCalls.Load() == 0 {
 			t.Fatalf("child %s was not stopped on shutdown", rec.spec.Key)
 		}
+	}
+}
+
+func TestSupervisorPreinstallsAndSpawnsVirtualSuperWagie(t *testing.T) {
+	t.Setenv("SUPERWAGIE_PREINSTALL", "1")
+	nodes := []deviceapi.AgentCredential{
+		{Agent: "superwagie", NodeID: "node_sw", Token: "tok_sw", CredentialID: "cred_machine", DeviceSecret: "secret_machine"},
+	}
+	started := make(chan []string, 1)
+	stopped := make(chan struct{}, 1)
+	h := newHarness(t, nodes, deviceapi.DeviceControlSnapshot{}, func(opts *Options) {
+		opts.Discover = func() []agents.AgentInfo { return nil }
+		opts.OnStarted = func(keys []string) { started <- keys }
+		opts.OnStopped = func() { stopped <- struct{}{} }
+	})
+	h.started, h.stopped = started, stopped
+	defer h.stop()
+	keys := h.start()
+	if strings.Join(keys, ",") != "superwagie" {
+		t.Fatalf("started keys = %v", keys)
+	}
+	waitFor(t, time.Second, "superwagie spawn", func() bool { return h.spawner.count() == 1 })
+	spawned := h.spawner.forKey("superwagie")
+	if len(spawned) != 1 || strings.Join(spawned[0].spec.RunArgs, " ") != "run --agent superwagie" {
+		t.Fatalf("superwagie spawn = %+v", spawned)
+	}
+	h.api.mu.Lock()
+	preinstalls := append([][]string(nil), h.api.preinstallCalls...)
+	h.api.mu.Unlock()
+	if len(preinstalls) != 1 || strings.Join(preinstalls[0], ",") != "superwagie" {
+		t.Fatalf("preinstall calls = %v", preinstalls)
 	}
 }
 

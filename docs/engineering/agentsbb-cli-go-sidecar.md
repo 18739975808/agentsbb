@@ -188,6 +188,11 @@
     verifying/restarting/succeeded/failed 分阶段回报、失败回执重投（最多 5 次）、
     upgrade-inflight.json 自证、`__relaunch` 隐藏命令在旧 supervisor 退出后
     拉起新版并交接单例锁。
+  - 与 1.3.93 发布分支对齐：迁移 superwagie 虚拟 agent（无 CLI，回合走本机
+    60502 HTTP + SSE；supervisor 免 PATH 探测并 preinstall 绑定，可用
+    SUPERWAGIE_PREINSTALL=0 关闭）；权限快照下发 workDir 并覆盖该 agent 的
+    运行 cwd/产物目录（Codex 按是否配置 workDir 选择沙箱与 elevated 参数）；
+    pair 新增 --agents 显式上报清单（含虚拟平台）。
 - 旧 Go CLI 合并：原 server/cmd/multica 拆为可复用 server/internal/legacycli（原
   multica 二进制入口保留为薄封装，原有命令/测试文件迁移），agentsbb 单一二进制
   同时挂载设备端与工作区命令。冲突映射：旧 login → auth login；旧 agent 子命令

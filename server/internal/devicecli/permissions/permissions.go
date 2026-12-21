@@ -31,7 +31,11 @@ type AgentPermissionEntry struct {
 	AllowChatroom   *bool  `json:"allowChatroom,omitempty"`
 	AllowFs         *bool  `json:"allowFs,omitempty"`
 	BehaviorPrompt  string `json:"behaviorPrompt"`
-	Version         int    `json:"version"`
+	// WorkDir is the owner-configured absolute working directory for this
+	// agent. nil means "not provided" (keep the prior value); an explicit
+	// empty string clears it.
+	WorkDir *string `json:"workDir,omitempty"`
+	Version int     `json:"version"`
 }
 
 type Snapshot struct {
@@ -79,6 +83,20 @@ func asNumber(value interface{}) int {
 	return int(number)
 }
 
+func optionalTrimmedString(row map[string]interface{}, camel, snake string) *string {
+	camelValue, camelPresent := row[camel]
+	snakeValue, snakePresent := row[snake]
+	if !camelPresent && !snakePresent {
+		return nil
+	}
+	text := asString(camelValue)
+	if text == "" {
+		text = asString(snakeValue)
+	}
+	trimmed := strings.TrimSpace(text)
+	return &trimmed
+}
+
 func ParseControlPermissions(raw interface{}, now int64) *Snapshot {
 	body, ok := raw.(map[string]interface{})
 	if !ok || body == nil {
@@ -118,6 +136,7 @@ func ParseControlPermissions(raw interface{}, now int64) *Snapshot {
 			AllowChatroom:   boolWithFallback(row, "allowChatroom", "allow_chatroom"),
 			AllowFs:         boolWithFallback(row, "allowFs", "allow_fs"),
 			BehaviorPrompt:  behavior,
+			WorkDir:         optionalTrimmedString(row, "workDir", "work_dir"),
 			Version:         asNumber(row["version"]),
 		})
 	}
@@ -141,6 +160,13 @@ func FromControl(control deviceapi.DeviceControlSnapshot, now int64) *Snapshot {
 		copied := *value
 		return &copied
 	}
+	copyString := func(value *string) *string {
+		if value == nil {
+			return nil
+		}
+		copied := *value
+		return &copied
+	}
 	for _, row := range control.Agents {
 		if row.Agent == "" && row.NodeID == "" {
 			continue
@@ -153,6 +179,7 @@ func FromControl(control deviceapi.DeviceControlSnapshot, now int64) *Snapshot {
 			AllowChatroom:   copyBool(row.AllowChatroom),
 			AllowFs:         copyBool(row.AllowFs),
 			BehaviorPrompt:  row.BehaviorPrompt,
+			WorkDir:         copyString(row.WorkDir),
 			Version:         row.Version,
 		})
 	}
@@ -277,6 +304,10 @@ func cloneEntry(entry AgentPermissionEntry) AgentPermissionEntry {
 	entry.AllowDiscussion = copyBool(entry.AllowDiscussion)
 	entry.AllowChatroom = copyBool(entry.AllowChatroom)
 	entry.AllowFs = copyBool(entry.AllowFs)
+	if entry.WorkDir != nil {
+		copied := *entry.WorkDir
+		entry.WorkDir = &copied
+	}
 	return entry
 }
 
@@ -352,6 +383,10 @@ func MergeSnapshot(previous *Snapshot, next Snapshot) Snapshot {
 		}
 		if merged.AllowFs == nil {
 			merged.AllowFs = prior.AllowFs
+		}
+		if merged.WorkDir == nil && prior.WorkDir != nil {
+			copied := *prior.WorkDir
+			merged.WorkDir = &copied
 		}
 		agents = append(agents, merged)
 	}
@@ -493,4 +528,14 @@ func BehaviorPromptFor(snapshot *Snapshot, nodeID, agent string) string {
 		return ""
 	}
 	return strings.TrimSpace(entry.BehaviorPrompt)
+}
+
+// WorkDirFor returns the owner-configured working directory for this agent,
+// or "" when none is configured.
+func WorkDirFor(snapshot *Snapshot, nodeID, agent string) string {
+	entry, ok := FindEntry(snapshot, nodeID, agent)
+	if !ok || entry.WorkDir == nil {
+		return ""
+	}
+	return strings.TrimSpace(*entry.WorkDir)
 }

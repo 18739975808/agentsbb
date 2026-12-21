@@ -120,6 +120,11 @@ func runAgentTurn(ctx context.Context, opts TurnOptions, headless func(context.C
 	if ctx.Err() != nil {
 		return "", ErrTurnAborted
 	}
+	// superwagie has no spawnable CLI: its turn talks to the local GUI app's
+	// HTTP service (POST session + SSE), never the headless/ACP branches.
+	if opts.AgentName == "superwagie" {
+		return RunSuperWagieTurn(ctx, opts.Prompt, opts.Cwd, opts.OnChunk)
+	}
 	if spec, ok := AcpTurnSpecFor(opts.AgentName); ok {
 		prompt := opts.Prompt
 		if opts.BehaviorPrompt != "" {

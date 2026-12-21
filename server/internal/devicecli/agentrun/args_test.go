@@ -15,9 +15,10 @@ func TestBuildAgentArgsCore(t *testing.T) {
 		want       string
 	}{
 		{"claude", "hi", "sonnet-4", "", nil, "-p|hi|--output-format|stream-json|--verbose|--include-partial-messages|--model|sonnet-4"},
-		{"codex", "hi", "gpt-5", "", nil, "exec|--sandbox|workspace-write|hi|--json|--skip-git-repo-check|-m|gpt-5"},
+		{"codex", "hi", "gpt-5", "", nil, "exec|--sandbox|danger-full-access|hi|--json|--skip-git-repo-check|-m|gpt-5"},
 		{"codex", "hi", "quukk_direct/glm-5.2", "", &ArgvContext{CWD: "D:\\work", FsRestricted: true, ResumeSessionID: "11111111-2222-3333-4444-555555555555"}, "exec|--sandbox|read-only|--cd|D:\\work|resume|11111111-2222-3333-4444-555555555555|hi|--json|--skip-git-repo-check|-c|model_provider=quukk_direct|-m|glm-5.2"},
-		{"codex", "hi", "quukk_direct/glm-5.2", "", &ArgvContext{CodexCredentialArgs: []string{"-c", "provider.env_key=KEY"}}, "exec|--sandbox|workspace-write|hi|--json|--skip-git-repo-check|-c|model_provider=quukk_direct|-m|glm-5.2|-c|provider.env_key=KEY"},
+		{"codex", "hi", "quukk_direct/glm-5.2", "", &ArgvContext{CodexCredentialArgs: []string{"-c", "provider.env_key=KEY"}}, "exec|--sandbox|danger-full-access|hi|--json|--skip-git-repo-check|-c|model_provider=quukk_direct|-m|glm-5.2|-c|provider.env_key=KEY"},
+		{"codex", "hi", "gpt-5", "", &ArgvContext{CWD: "D:\\work"}, "exec|--sandbox|workspace-write|-c|windows.sandbox=\"elevated\"|--cd|D:\\work|hi|--json|--skip-git-repo-check|-m|gpt-5"},
 		{"opencode", "hi", "glm-4.7", "cm-group-g1", nil, "run|hi|--format|json|--thinking|--model|glm-4.7"},
 		{"openclaw", "hi", "m1", "cm-group-g1", nil, "agent|--local|--json|-m|hi|--session-key|cm-group-g1|--model|m1"},
 		{"hermes", "hi", "quukk/glm-5.3", "cm-group-g1", nil, "chat|-q|hi|--oneshot|--format|stream-json|-m|glm-5.3|--provider|quukk"},

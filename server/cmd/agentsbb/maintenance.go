@@ -104,6 +104,24 @@ func resolveServerUpgradeIntent(ctx context.Context, current string) (*deviceapi
 	return snapshot.Upgrade, creds.ServerURL
 }
 
+// normalizeReportedAgents expands comma-separated / repeated --agents values
+// and de-duplicates them in order. Empty input falls back to PATH discovery.
+func normalizeReportedAgents(values []string) []string {
+	seen := make(map[string]bool)
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		for _, part := range strings.Split(value, ",") {
+			name := strings.TrimSpace(part)
+			if name == "" || seen[name] {
+				continue
+			}
+			seen[name] = true
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
 func runUpdateCommand(cmd *cobra.Command, check, force, noRestart bool) error {
 	ctx := cmd.Context()
 	if ctx == nil {

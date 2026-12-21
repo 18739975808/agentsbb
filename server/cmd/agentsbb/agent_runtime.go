@@ -106,7 +106,13 @@ func runAgentRuntimeCommand(cmd *cobra.Command, agentName, model, opsSuffix, ops
 	cwd := ""
 	machineOps := false
 	var opsBoundAgents []string
-	if agentName == "ops" {
+	if agentName == "superwagie" {
+		// Virtual agent without a CLI: turns go to the local SuperWagie GUI HTTP
+		// service (see agentrun.RunSuperWagieTurn).
+		execAgentName = "superwagie"
+		identity = "superwagie"
+		execPath = ""
+	} else if agentName == "ops" {
 		execAgentName = "opencode"
 		identity = "ops"
 		execPath = findAgentExecutable(discovered, "opencode")
@@ -170,6 +176,13 @@ func runAgentRuntimeCommand(cmd *cobra.Command, agentName, model, opsSuffix, ops
 	if selfUserID == "" {
 		return errors.New("rongcloud connect returned empty self user id")
 	}
+	effectiveCwd := cwd
+	if configured := permissions.WorkDirFor(permissions.LoadSnapshot(permissions.LoadOptions{}), creds.NodeID, agentName); configured != "" {
+		effectiveCwd = configured
+		if configured != cwd {
+			logf("agent work dir: using configured directory %s", configured)
+		}
+	}
 
 	processedPath := stores.DefaultProcessedUIDsPath(creds.NodeID)
 	answeredPath := stores.DefaultAnsweredTurnsPath(creds.NodeID)
@@ -192,9 +205,9 @@ func runAgentRuntimeCommand(cmd *cobra.Command, agentName, model, opsSuffix, ops
 		},
 		SelfUserID: selfUserID, NodeID: selfUserID,
 		AgentName: execAgentName, AgentIdentity: identity,
-		ExecPath: execPath, Cwd: cwd, RunModel: model,
-		ReviseSourceDir: cwd,
-		ArtifactDir:     cwd,
+		ExecPath: execPath, Cwd: effectiveCwd, RunModel: model,
+		ReviseSourceDir: effectiveCwd,
+		ArtifactDir:     effectiveCwd,
 		UploadArtifact: func(ctx context.Context, artifact devartifacts.ProducedArtifact) (*devruntime.UploadedArtifact, error) {
 			if creds.NodeID == "" || creds.CredentialID == "" || creds.DeviceSecret == "" {
 				artifactUploadWarned.Do(func() {
@@ -229,6 +242,9 @@ func runAgentRuntimeCommand(cmd *cobra.Command, agentName, model, opsSuffix, ops
 			return permissions.LoadSnapshot(permissions.LoadOptions{})
 		},
 		ProbeRuntime: func(string) (string, string) {
+			if agentName == "superwagie" {
+				return "ready", "superwagie local HTTP service"
+			}
 			if info, err := os.Stat(execPath); err == nil && !info.IsDir() {
 				return "ready", "runtime binary present"
 			}

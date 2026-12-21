@@ -175,6 +175,7 @@ func main() {
 			server, _ := cmd.Flags().GetString("server")
 			name, _ := cmd.Flags().GetString("name")
 			aiType, _ := cmd.Flags().GetString("ai-type")
+			explicitAgents, _ := cmd.Flags().GetStringSlice("agents")
 			noStart, _ := cmd.Flags().GetBool("no-start")
 			server = normalizeServer(server)
 			client := deviceapi.New(server)
@@ -183,6 +184,10 @@ func main() {
 			agentNames := make([]string, 0, len(found))
 			for _, item := range found {
 				agentNames = append(agentNames, item.Name)
+			}
+			reportedAgents := agentNames
+			if explicit := normalizeReportedAgents(explicitAgents); len(explicit) > 0 {
+				reportedAgents = explicit
 			}
 			displayName := name
 			if displayName == "" {
@@ -200,7 +205,7 @@ func main() {
 					NodeType:      "ai",
 					MacAddress:    machineID,
 					PairingTicket: ticket,
-					Agents:        agentNames,
+					Agents:        reportedAgents,
 				})
 				if err != nil {
 					if strings.Contains(err.Error(), "attribution") {
@@ -245,7 +250,7 @@ func main() {
 				return nil
 			}
 
-			device, err := client.StartDevicePairing(cmd.Context(), machineID, hostnameOrUnknown(), platformName(), agentNames)
+			device, err := client.StartDevicePairing(cmd.Context(), machineID, hostnameOrUnknown(), platformName(), reportedAgents)
 			if err != nil {
 				return err
 			}
@@ -299,7 +304,9 @@ func main() {
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "授权完成，已接入：%s\n", strings.Join(names, ", "))
 			if !noStart {
-				fmt.Fprintln(cmd.ErrOrStderr(), "note: background supervisor auto-start will be enabled after the Go run/start migration")
+				if err := daemon.Start(cmd.Context(), daemon.DefaultPaths(), daemon.StartOptions{}, cmd.OutOrStdout(), cmd.ErrOrStderr()); err != nil {
+					return err
+				}
 			}
 			return nil
 		},
@@ -308,6 +315,7 @@ func main() {
 	pair.Flags().String("server", state.DefaultServer, "AgentsBB server base URL")
 	pair.Flags().String("name", "", "node display name")
 	pair.Flags().String("ai-type", "opencode", "agent platform (claude, codex, opencode, ...)")
+	pair.Flags().StringSlice("agents", nil, "agent platforms to report on register (comma or repeated)")
 	pair.Flags().Bool("no-start", false, "do not start the background supervisor after authorization")
 	root.AddCommand(pair)
 
