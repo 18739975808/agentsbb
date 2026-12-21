@@ -116,9 +116,14 @@
   - 指令处理：device_status_request 状态回报（PID/运行时长/内存/会话表/诊断，
     过期请求跳过，顶层 data 与字符串 content 双写）；summarize_title 标题回合
     （20s 默认/5s~60s 超时预算、去重、10 字标题清洗、command_result 回执）；
+    recommend_roles 角色推荐回合（五种讨论风格的专属角色骨架与口吻段落、
+    目标角色数取 min(3, max_roles)、服务端 timeout_seconds 预算夹逼、
+    10 分钟过期与 requestId 去重、新请求中止并覆盖旧推荐回合、
+    JSON 裸对象/围栏/嵌入文本提取与角色名/人设/发言顺序校验、
+    roles/error command_result 回执含 elapsed_ms）；
     discussion_cancel v2/v3 解析、按目标轮次/房间/非私聊定位并取消活动流、
     discussion_cancel_ack（cancelled/already_terminal/not_started）。
-    暂未迁移 ACP、opencode serve、权限/提问 pending 交互回灌、角色推荐、
+    暂未迁移 ACP、opencode serve、权限/提问 pending 交互回灌、
     指令层行为规范注入与产物上传。
 - 旧 Go CLI 合并待处理同名命令语义：agent（旧=工作区智能体管理 / 新=按账号启停）、
   login（旧=登录工作区 / 新=刷新设备 IM token）、daemon（旧=工作区任务守护进程 /

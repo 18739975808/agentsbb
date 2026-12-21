@@ -80,6 +80,12 @@ type htmlCardEntry struct {
 	fromUserID string
 }
 
+type activeRoleRecommend struct {
+	requestID  string
+	cancel     context.CancelFunc
+	superseded bool
+}
+
 type Dispatcher struct {
 	deps                 DispatcherDeps
 	mu                   sync.Mutex
@@ -90,6 +96,9 @@ type Dispatcher struct {
 	startedAt            time.Time
 	answeredTitleIDs     map[string]bool
 	answeredTitleOrder   []string
+	activeRoleRecommend  *activeRoleRecommend
+	answeredRoleIDs      map[string]bool
+	answeredRoleOrder    []string
 }
 
 func NewDispatcher(deps DispatcherDeps) *Dispatcher {
@@ -107,6 +116,7 @@ func NewDispatcher(deps DispatcherDeps) *Dispatcher {
 		gateNoticeLastSentAt: map[string]int64{}, loggedGateReasons: map[string]bool{},
 		htmlCards: map[string]htmlCardEntry{}, startedAt: deps.Now(),
 		answeredTitleIDs: map[string]bool{},
+		answeredRoleIDs:  map[string]bool{},
 	}
 }
 
@@ -672,6 +682,100 @@ func (d *Dispatcher) handleTitleSummarize(ctx context.Context, msg InboundIMMess
 	return nil
 }
 
+func (d *Dispatcher) handleRoleRecommend(ctx context.Context, msg InboundIMMessage, cmd *protocol.CommandContent) error {
+	req := ParseRoleRecommendRequest(cmd)
+	if req == nil {
+		return nil
+	}
+	if req.HasTimestamp {
+		age := d.deps.Now().UnixMilli() - req.Timestamp
+		if age > StaleRoleRecommendRequestMs {
+			d.logf("role recommend: skipping stale request %s (%dms old)", req.RequestID, age)
+			return nil
+		}
+	}
+	d.mu.Lock()
+	if d.answeredRoleIDs[req.RequestID] {
+		d.mu.Unlock()
+		d.logf("role recommend: skipping replayed request %s (already answered)", req.RequestID)
+		return nil
+	}
+	supersededID := ""
+	if previous := d.activeRoleRecommend; previous != nil {
+		supersededID = previous.requestID
+		previous.superseded = true
+		previous.cancel()
+	}
+	turnCtx, cancel := context.WithCancel(ctx)
+	state := &activeRoleRecommend{requestID: req.RequestID, cancel: cancel}
+	d.activeRoleRecommend = state
+	d.mu.Unlock()
+	defer cancel()
+	if supersededID != "" {
+		d.logf("role recommend: aborting superseded request %s (new %s)", supersededID, req.RequestID)
+	}
+	start := d.deps.Now()
+	d.logf("role recommend: request %s max_roles=%d from %s", req.RequestID, req.MaxRoles, msg.FromUserID)
+	fsGate := permissions.FsRestrictionFor(d.permissionSnapshot(), d.agentIdentity())
+	out, err := d.deps.Runner.Run(turnCtx, agentrun.TurnOptions{
+		ExecPath: d.deps.ExecPath, AgentName: d.deps.AgentName, AgentIdentity: d.deps.AgentIdentity,
+		Prompt: BuildRoleRecommendPrompt(req), Model: d.effectiveModel(req.Model),
+		Cwd: d.deps.Cwd, FsRestricted: fsGate.Restricted,
+		Timeout: time.Duration(req.TimeoutMs) * time.Millisecond, Lean: true,
+	})
+	elapsed := d.deps.Now().Sub(start).Milliseconds()
+	if d.finishActiveRoleRecommend(state) {
+		d.logf("role recommend: superseded request %s aborted after %dms", req.RequestID, elapsed)
+		d.rememberAnsweredRole(req.RequestID)
+		return nil
+	}
+	var reply string
+	if err != nil {
+		message := err.Error()
+		if message == "" {
+			message = "agent turn failed"
+		}
+		d.logf("role recommend: agent turn failed for %s: %s", req.RequestID, message)
+		reply = BuildRoleRecommendationError(req.RequestID, message, &elapsed)
+	} else if roles, ok := ParseRoleRecommendationOutput(out, req.MaxRoles); ok {
+		reply = BuildRoleRecommendationResponse(req.RequestID, roles, &elapsed)
+		d.logf("role recommend: answered %s with %d role(s) in %dms", req.RequestID, len(roles), elapsed)
+	} else {
+		d.logf("role recommend: could not parse an answer for %s", req.RequestID)
+		reply = BuildRoleRecommendationError(req.RequestID, "role recommendation invalid", &elapsed)
+	}
+	if err := d.send(ctx, msg.FromUserID, "command", reply); err != nil {
+		return err
+	}
+	d.rememberAnsweredRole(req.RequestID)
+	return nil
+}
+
+func (d *Dispatcher) finishActiveRoleRecommend(state *activeRoleRecommend) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	superseded := state.superseded
+	if d.activeRoleRecommend == state {
+		d.activeRoleRecommend = nil
+	}
+	return superseded
+}
+
+func (d *Dispatcher) rememberAnsweredRole(requestID string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.answeredRoleIDs[requestID] {
+		return
+	}
+	d.answeredRoleIDs[requestID] = true
+	d.answeredRoleOrder = append(d.answeredRoleOrder, requestID)
+	for len(d.answeredRoleOrder) > roleRecommendAnsweredCacheLimit {
+		oldest := d.answeredRoleOrder[0]
+		d.answeredRoleOrder = d.answeredRoleOrder[1:]
+		delete(d.answeredRoleIDs, oldest)
+	}
+}
+
 func (d *Dispatcher) handleDiscussionCancel(ctx context.Context, msg InboundIMMessage, cancel *DiscussionCancelRequest) error {
 	d.mu.Lock()
 	var candidates []*activeStream
@@ -746,6 +850,9 @@ func (d *Dispatcher) handleCommand(ctx context.Context, msg InboundIMMessage) er
 	}
 	if cmd.Action == TitleSummarizeAction {
 		return d.handleTitleSummarize(ctx, msg, cmd)
+	}
+	if cmd.Action == RoleRecommendAction {
+		return d.handleRoleRecommend(ctx, msg, cmd)
 	}
 	if cmd.Action == "reset_session" {
 		convID := firstNonEmptyParam(cmd.Params, "conversation_id", "chatroom_id", "chatroomId", "group_id", "groupId")
