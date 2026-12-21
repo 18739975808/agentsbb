@@ -26,23 +26,10 @@ const (
 	streamJSONHardBytes     = int64(0) // unlimited
 	TurnOutputTruncatedCode = "output_truncated"
 	TurnAgentIncompleteCode = "agent_incomplete"
-	TurnAPIErrorCode        = "api_error"
+	TurnAgentFailedCode     = "agent_failed"
 )
 
 var ErrTurnAborted = errors.New("agent turn aborted")
-
-type TurnIncompleteError struct {
-	Code        string
-	PartialText string
-	Message     string
-}
-
-func (e *TurnIncompleteError) Error() string {
-	if e.Message != "" {
-		return e.Message
-	}
-	return e.Code
-}
 
 type TurnOptions struct {
 	ExecPath        string
@@ -480,7 +467,7 @@ func RunAgentTurn(ctx context.Context, opts TurnOptions) (string, error) {
 		finishActivity()
 		if apiErrorText != "" {
 			return "", &TurnIncompleteError{
-				Code:        TurnAPIErrorCode,
+				Code:        ClassifyTurnError(apiErrorText),
 				PartialText: strings.TrimSpace(streamedText),
 				Message:     apiErrorText,
 			}
@@ -505,6 +492,9 @@ func RunAgentTurn(ctx context.Context, opts TurnOptions) (string, error) {
 					Code:        TurnAgentIncompleteCode,
 					PartialText: streamedText,
 					Message:     message,
+					FailedStep: &TurnFailedStep{
+						Label: lastStep.Label, Command: failedCmd, Output: failedOut,
+					},
 				}
 			}
 		}

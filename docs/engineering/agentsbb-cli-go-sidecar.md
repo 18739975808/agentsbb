@@ -95,8 +95,9 @@
       运行时 error 帧保留部分正文；工具步骤 activity 追踪（claude/codex/opencode/
       hermes/dsh/cursor/pi，步骤时间戳与 running→done/failed 收敛）、完成后失败工具
       无后续正文判 agent_incomplete；openclaw/qwenpaw JSON 信封正文与思考/工具汇总、
-      openclaw 未完整收尾判定、codearts 输出清理。暂未迁移 ACP、opencode serve、
-      turn-error 分类与自动续跑。
+      openclaw 未完整收尾判定、codearts 输出清理；turn-error 稳定短码分类（额度/余额/
+      鉴权/限流/无可用渠道/内容安全/超时等）、中文诊断文案、失败工具上下文与
+      自动续跑提示词，运行时 error 帧按分类码上报。暂未迁移 ACP 与 opencode serve。
 - 旧 Go CLI 合并待处理同名命令语义：agent（旧=工作区智能体管理 / 新=按账号启停）、
   login（旧=登录工作区 / 新=刷新设备 IM token）、daemon（旧=工作区任务守护进程 /
   新=设备 supervisor）、update（旧=multica 更新 / 新=agentsbb 自更新）。确定映射

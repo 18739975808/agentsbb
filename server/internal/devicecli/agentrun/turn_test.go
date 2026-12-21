@@ -131,7 +131,7 @@ func TestRunAgentTurnAPIErrorKeepsPartialText(t *testing.T) {
 	if !errors.As(err, &incomplete) {
 		t.Fatalf("error = %v, want TurnIncompleteError", err)
 	}
-	if incomplete.Code != TurnAPIErrorCode || incomplete.PartialText != "部分" ||
+	if incomplete.Code != TurnModelUnavailableCode || incomplete.PartialText != "部分" ||
 		!strings.Contains(incomplete.Message, "API Error: 503") {
 		t.Fatalf("incomplete = %+v", incomplete)
 	}
