@@ -86,6 +86,14 @@
     codebuddy --port 0、无策略 agent 不注入）、思考流能力集合；BuildAgentArgs
     覆蓋 24 个 agent 的一次性 argv 形态、ARGV 8000 字符 UTF-16 上限回退 stdin、
     codex sandbox/--cd/凭据参数顺序、各 agent 会话续接参数。
+  - agentrun 进程与单轮执行：
+    - RunAgentCommand：短命令执行、超时/上下文取消、最大输出截断、stderr 兜底、
+      stopWhen 早退杀进程、Windows .cmd shim 穿透与 cmd 回退换行清理、进程树清理。
+    - RunAgentTurn：headless 单轮执行，argv/stdin 模式（含 pi/omp 与 dsh execute 帧）、
+      流式正文/思考/会话 id 回调、整段快照前缀换算、opencode part 去重、
+      输出缓冲上限与硬上限、进程超时/中止、非零退出错误（含 stderr 与 stdout 尾部）、
+      运行时 error 帧保留部分正文。暂未迁移 ACP、opencode serve、activity 追踪与
+      openclaw/qwenpaw 信封解析。
 - 旧 Go CLI 合并待处理同名命令语义：agent（旧=工作区智能体管理 / 新=按账号启停）、
   login（旧=登录工作区 / 新=刷新设备 IM token）、daemon（旧=工作区任务守护进程 /
   新=设备 supervisor）、update（旧=multica 更新 / 新=agentsbb 自更新）。确定映射
