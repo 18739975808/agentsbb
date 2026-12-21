@@ -14,6 +14,7 @@
     "build": "tsc -p tsconfig.json",
     "build:bin": "tsc -p tsconfig.json && node scripts/pack.mjs",
     "build:exe": "node scripts/build-exe.mjs",
+    "build:bridge": "node scripts/build-exe.mjs --entry src/rongcloud-bridge.ts --name agentsbb-rongcloud-bridge",
     "test": "vitest run",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "lint": "eslint src --ext .ts"
