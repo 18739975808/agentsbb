@@ -29,7 +29,8 @@
   配对 /api/claw/pairing/device（创建+轮询）。
 - Go CLI 新增命令：register、pair（手动 --ticket 与浏览器设备码授权流程）、login、
   agents（25 种已知 Agent CLI 探测，含 Windows 候选目录）、agent start|stop|restart
-  （按账号启停，通过服务端 /api/claw/device/control/set 下发）。原 doctor/version 保留。
+  （按账号启停，通过服务端 /api/claw/device/control/set 下发）、status、logs、
+  daemon status|logs（读取与 TS 版兼容的 supervisor 状态/日志文件）。原 doctor/version 保留。
 - 已补 Go 单测覆盖 state/api/agents/rongcloudbridge，全部通过。
 - 旧 Go CLI 合并待处理同名命令语义：agent（旧=工作区智能体管理 / 新=按账号启停）、
   login（旧=登录工作区 / 新=刷新设备 IM token）、daemon（旧=工作区任务守护进程 /

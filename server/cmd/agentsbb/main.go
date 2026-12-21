@@ -21,6 +21,7 @@ import (
 
 	"github.com/multica-ai/multica/server/internal/devicecli/agents"
 	deviceapi "github.com/multica-ai/multica/server/internal/devicecli/api"
+	"github.com/multica-ai/multica/server/internal/devicecli/daemon"
 	"github.com/multica-ai/multica/server/internal/devicecli/rongcloudbridge"
 	"github.com/multica-ai/multica/server/internal/devicecli/state"
 )
@@ -379,6 +380,75 @@ func main() {
 		},
 	}
 	root.AddCommand(agentCmd)
+
+	statusCmd := &cobra.Command{
+		Use:           "status",
+		Short:         "Show stored identity and whether the supervisor is running",
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			creds, err := state.DefaultKeystore().Load()
+			if err != nil {
+				return err
+			}
+			if creds == nil {
+				fmt.Fprintln(cmd.OutOrStdout(), "not registered; run agentsbb register or pair first")
+			} else {
+				tokenState := "missing"
+				if creds.Token != "" {
+					tokenState = "present"
+				}
+				fmt.Fprintf(cmd.OutOrStdout(), "node: %s\nserver: %s\ntoken: %s\n", creds.NodeID, creds.ServerURL, tokenState)
+			}
+			paths := daemon.DefaultPaths()
+			fmt.Fprint(cmd.OutOrStdout(), daemon.FormatStatus(daemon.Status(paths), paths))
+			return nil
+		},
+	}
+	root.AddCommand(statusCmd)
+
+	var logLines int
+	logsCmd := &cobra.Command{
+		Use:           "logs",
+		Short:         "Show recent supervisor logs",
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			paths := daemon.DefaultPaths()
+			latest, err := daemon.LatestLog(paths)
+			if err != nil {
+				return err
+			}
+			data, err := os.ReadFile(latest)
+			if err != nil {
+				return err
+			}
+			fmt.Fprint(cmd.OutOrStdout(), daemon.TailLines(string(data), logLines))
+			return nil
+		},
+	}
+	logsCmd.Flags().IntVar(&logLines, "lines", 40, "lines to show")
+	root.AddCommand(logsCmd)
+
+	daemonCmd := &cobra.Command{
+		Use:           "daemon <action>",
+		Short:         "Background-supervisor actions: status | logs (start/stop/restart/watchdog/install-service/uninstall pending migration)",
+		Args:          cobra.RangeArgs(1, 2),
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			switch args[0] {
+			case "status":
+				return statusCmd.RunE(cmd, nil)
+			case "logs":
+				return logsCmd.RunE(cmd, nil)
+			default:
+				return fmt.Errorf("unknown or not-yet-migrated daemon action '%s'; currently supported: status | logs", args[0])
+			}
+		},
+	}
+	daemonCmd.Flags().IntVar(&logLines, "lines", 40, "lines to show for daemon logs")
+	root.AddCommand(daemonCmd)
 
 	if err := root.Execute(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
