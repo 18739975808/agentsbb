@@ -146,7 +146,7 @@ jobs:
           EXPECTED: ${{ steps.version.outputs.value }}
         run: |
           set -euo pipefail
-          artifact="${{ matrix.artifact }}"
+          artifact="./${{ matrix.artifact }}"
           out="$RUNNER_TEMP/go-cli-version.out"
           err="$RUNNER_TEMP/go-cli-version.err"
           rc=0
