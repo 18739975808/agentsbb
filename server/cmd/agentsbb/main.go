@@ -10,6 +10,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"runtime"
@@ -331,6 +332,54 @@ func main() {
 	}
 	root.AddCommand(listAgents)
 
+	agentCmd := &cobra.Command{
+		Use:           "agent <action> [name]",
+		Short:         "Start / stop / restart ONE agent on this device, leaving the others alone",
+		Args:          cobra.RangeArgs(1, 2),
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			action := strings.ToLower(strings.TrimSpace(args[0]))
+			if action != "start" && action != "stop" && action != "restart" {
+				return fmt.Errorf("unknown action '%s'; try: start | stop | restart", args[0])
+			}
+			target := ""
+			if len(args) > 1 {
+				target = strings.TrimSpace(args[1])
+			}
+			if target == "" {
+				target = strings.TrimSpace(os.Getenv("AGENTSBB_OPS_SCOPE"))
+			}
+			if target == "" {
+				return fmt.Errorf("which agent? e.g. agentsbb agent restart opencode")
+			}
+			creds, err := loadDeviceCredentials()
+			if err != nil {
+				return err
+			}
+			if creds == nil {
+				return fmt.Errorf("not registered; run agentsbb pair first")
+			}
+			if creds.CredentialID == "" || creds.DeviceSecret == "" {
+				return fmt.Errorf("no device credential; run agentsbb pair on this device first")
+			}
+			client := deviceapi.New(normalizeServer(creds.ServerURL))
+			result, err := client.SetDeviceControl(cmd.Context(), creds.NodeID, creds.CredentialID, creds.DeviceSecret, target, action)
+			if err != nil {
+				return err
+			}
+			verb := "启动"
+			if action == "stop" {
+				verb = "停止"
+			} else if action == "restart" {
+				verb = "重启"
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "%s：%s指令已下发（version %d）。supervisor 每 10 秒同步一次，可用 agentsbb status 复核。\n", result.Agent, verb, result.Version)
+			return nil
+		},
+	}
+	root.AddCommand(agentCmd)
+
 	if err := root.Execute(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -343,4 +392,15 @@ func hostnameOrUnknown() string {
 		return "unknown"
 	}
 	return hostname
+}
+
+func loadDeviceCredentials() (*state.StoredCredentials, error) {
+	if raw := strings.TrimSpace(os.Getenv("AGENTSBB_AGENT_CREDS")); raw != "" {
+		var creds state.StoredCredentials
+		if err := json.Unmarshal([]byte(raw), &creds); err == nil {
+			creds = state.MigrateServerURL(creds)
+			return &creds, nil
+		}
+	}
+	return state.DefaultKeystore().Load()
 }

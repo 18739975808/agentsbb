@@ -35,6 +35,10 @@ func TestRegisterClaimRefreshAndDevicePairing(t *testing.T) {
 				"status": "claimed", "expires_at": "2026-12-18T23:59:59Z",
 				"bound_agents": []map[string]interface{}{{"agent": "claude", "node_id": "node-9"}},
 			}})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/claw/device/control/set":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"data": map[string]interface{}{
+				"agent": "claude", "nodeId": "node-9", "desiredState": "running", "version": 4, "restart": false,
+			}})
 		default:
 			http.NotFound(w, r)
 		}
@@ -71,6 +75,10 @@ func TestRegisterClaimRefreshAndDevicePairing(t *testing.T) {
 	state, err := client.PollDevicePairing(ctx, "pt_dev")
 	if err != nil || state.Status != "claimed" || len(state.BoundAgents) != 1 || state.BoundAgents[0].Agent != "claude" {
 		t.Fatalf("poll pairing = %+v, %v", state, err)
+	}
+	control, err := client.SetDeviceControl(ctx, "node-9", "cred-9", "sec-9", "claude", "start")
+	if err != nil || control.Agent != "claude" || control.DesiredState != "running" || control.Version != 4 {
+		t.Fatalf("control = %+v, %v", control, err)
 	}
 }
 

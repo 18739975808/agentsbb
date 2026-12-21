@@ -70,6 +70,14 @@ type DevicePairingState struct {
 	BoundAgents []BoundAgent
 }
 
+type DeviceControlResult struct {
+	Agent        string
+	NodeID       string
+	DesiredState string
+	Version      int
+	Restart      bool
+}
+
 func (c *Client) do(ctx context.Context, method, path string, body interface{}) (map[string]interface{}, error) {
 	var reader io.Reader
 	if body != nil {
@@ -269,4 +277,35 @@ func (c *Client) PollDevicePairing(ctx context.Context, ticket string) (DevicePa
 		}
 	}
 	return state, nil
+}
+
+// SetDeviceControl asks the server to start, stop or restart one bound agent
+// on this device; the device supervisor reconciles it on its next poll.
+func (c *Client) SetDeviceControl(ctx context.Context, nodeID, credentialID, secret, target, action string) (DeviceControlResult, error) {
+	out, err := c.do(ctx, http.MethodPost, "/api/claw/device/control/set", map[string]interface{}{
+		"nodeId": nodeID, "credentialId": credentialID, "secret": secret,
+		"target": target, "action": action,
+	})
+	if err != nil {
+		return DeviceControlResult{}, err
+	}
+	data, ok := out["data"].(map[string]interface{})
+	if !ok {
+		return DeviceControlResult{}, fmt.Errorf("POST /api/claw/device/control/set: unexpected response shape")
+	}
+	result := DeviceControlResult{
+		Agent:        stringField(data, "agent"),
+		NodeID:       stringField(data, "nodeId"),
+		DesiredState: stringField(data, "desiredState"),
+	}
+	if v, ok := data["version"].(float64); ok {
+		result.Version = int(v)
+	}
+	if v, ok := data["restart"].(bool); ok {
+		result.Restart = v
+	}
+	if result.Agent == "" {
+		return DeviceControlResult{}, fmt.Errorf("POST /api/claw/device/control/set: unexpected response shape")
+	}
+	return result, nil
 }
