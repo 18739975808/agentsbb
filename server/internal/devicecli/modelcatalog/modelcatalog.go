@@ -797,7 +797,7 @@ var agentModelList = map[string]ModelListSpec{
 
 // Agent capabilities map: only agents whose catalogs are implemented here.
 var knownCapabilities = map[string]string{
-	"claude": "static", "codex": "config", "opencode": "cli", "codebuddy": "config",
+	"claude": "control", "codex": "config", "opencode": "cli", "codebuddy": "config",
 	"codearts": "cli", "deveco": "cli", "openclaw": "cli", "hermes": "acp",
 	"pi": "cli", "omp": "cli", "cursor-agent": "cli", "kimi": "cli",
 	"reasonix": "acp", "dsh": "cli", "kiro-cli": "acp", "agy": "cli",
@@ -899,7 +899,18 @@ func (l *Loader) resolve(ctx context.Context) Catalog {
 	if l.opts.ReadAgentDefaultModel != nil {
 		defaultModel = strings.TrimSpace(l.opts.ReadAgentDefaultModel())
 	}
-	if static := staticCatalogFor(agentName); static != nil && capability != "config" {
+	liveClaude := false
+	if agentName == "claude" && l.opts.ExecPath != "" {
+		if live := discoverClaudeCatalog(ctx, l.opts.ExecPath, l.opts.Logger); live != nil {
+			mergeCatalogGroups(grouped, *live)
+			if defaultModel == "" && live.DefaultModel != nil {
+				defaultModel = *live.DefaultModel
+			}
+			liveClaude = true
+			l.logger(fmt.Sprintf("model catalog: claude live discovery -> %d model(s)", len(live.Providers[0].Models)))
+		}
+	}
+	if static := staticCatalogFor(agentName); static != nil && capability != "config" && !liveClaude {
 		mergeCatalogGroups(grouped, *static)
 		if defaultModel == "" && static.DefaultModel != nil {
 			defaultModel = *static.DefaultModel

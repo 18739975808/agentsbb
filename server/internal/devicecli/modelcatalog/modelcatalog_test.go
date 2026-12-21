@@ -157,7 +157,7 @@ func TestLoaderRealEnvironmentSmoke(t *testing.T) {
 	for _, item := range discovered {
 		pathByName[item.Name] = item.Path
 	}
-	for _, agentName := range []string{"opencode", "openclaw", "qwenpaw", "zeroclaw", "cursor-agent", "agy"} {
+	for _, agentName := range []string{"claude", "opencode", "openclaw", "qwenpaw", "zeroclaw", "cursor-agent", "hermes"} {
 		execPath := pathByName[agentName]
 		if execPath == "" {
 			t.Logf("%s: not installed", agentName)
@@ -189,5 +189,31 @@ func TestHermesConfigAndProviderProbe(t *testing.T) {
 	ids := probeProviderModels(context.Background(), server.Client(), cfg.endpoints[0].baseURL, cfg.endpoints[0].apiKey, time.Second)
 	if !reflect.DeepEqual(ids, []string{"glm-5.2", "deepseek-v4-pro"}) || gotAuth != "Bearer test-key" {
 		t.Fatalf("ids=%v auth=%q", ids, gotAuth)
+	}
+}
+
+func TestClaudeLiveCatalogParse(t *testing.T) {
+	stdout := "noise\n" + `{"type":"control_response","response":{"request_id":"agentsbb-list-models","subtype":"success","response":{"models":[{"value":"default","resolvedModel":"claude-opus-5-5","displayName":"Default (recommended)"},{"value":"opus","resolvedModel":"claude-opus-5-5","displayName":"Opus 5.5"},{"value":"sonnet","resolvedModel":"claude-sonnet-5","displayName":"Sonnet 5"},{"value":"legacy","resolvedModel":"claude-old","displayName":"Old","disabled":true}]}}}` + "\n"
+	rows, unsupported, found := parseClaudeListModels(stdout)
+	if !found || unsupported || len(rows) != 4 {
+		t.Fatalf("rows=%v unsupported=%v found=%v", rows, unsupported, found)
+	}
+	catalog := claudeCatalogFromRows(rows)
+	if catalog.DefaultModel == nil || *catalog.DefaultModel != "anthropic/claude-opus-5-5" {
+		t.Fatalf("default = %v", catalog.DefaultModel)
+	}
+	if len(catalog.Providers) != 1 || len(catalog.Providers[0].Models) != 2 {
+		t.Fatalf("catalog = %+v", catalog)
+	}
+	for _, model := range catalog.Providers[0].Models {
+		if model.ID == "claude-old" {
+			t.Fatal("disabled model must be skipped")
+		}
+		if model.ID == "claude-opus-5-5" && model.Name != "Opus 5.5" {
+			t.Fatalf("concrete alias should override provisional default label: %+v", model)
+		}
+	}
+	if _, unsupported, found := parseClaudeListModels(`{"type":"control_response","response":{"request_id":"agentsbb-list-models","subtype":"error","error":"Unsupported control request subtype"}}`); !found || !unsupported {
+		t.Fatal("unsupported subtype must be detected")
 	}
 }
