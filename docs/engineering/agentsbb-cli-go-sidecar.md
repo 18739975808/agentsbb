@@ -154,7 +154,7 @@
     OPENCODE_CONFIG 注入子进程环境）；your_turn 非私聊轮次向 Agent 传 Terse。
     Codex 输出风格标记块与旧标记归一、config.toml 慢启动插件（slack /
     google-calendar）enabled 禁用；qwen settings.json 自动记忆提取器默认关闭
-    兜底（用户显式配置不动）。其余未迁移：旧 CLI 合并、sidecar 内置打包。
+    兜底（用户显式配置不动）。其余未迁移：sidecar 内置打包与发布流水线。
   - opencode serve 回合：1.x 走 POST /session → GET /event SSE → POST /message，
     处理 part.delta 暂存/刷新（80 条或 2s 兜底）、part.updated、工具步骤、
     session.idle/error，收尾 120ms 最小/800ms 空闲窗口与权威正文/用量提取；
@@ -165,18 +165,22 @@
     serve env 派生配置、启动解析监听 URL 与 1200ms 密码宽限 + /api/event 401
     探测 v2、25s 启动超时、优雅停止杀进程树；启动失败按 IsServeStartupFailure
     回退 headless/run，prompt 发出后的失败不重跑。
-- 旧 Go CLI 合并待处理同名命令语义：agent（旧=工作区智能体管理 / 新=按账号启停）、
-  login（旧=登录工作区 / 新=刷新设备 IM token）、daemon（旧=工作区任务守护进程 /
-  新=设备 supervisor）、update（旧=multica 更新 / 新=agentsbb 自更新）。确定映射
-  后再将旧 CLI 拆为可复用包并接入同一 root。
+- 旧 Go CLI 合并：原 server/cmd/multica 拆为可复用 server/internal/legacycli（原
+  multica 二进制入口保留为薄封装，原有命令/测试文件迁移），agentsbb 单一二进制
+  同时挂载设备端与工作区命令。冲突映射：旧 login → auth login；旧 agent 子命令
+  （list/get/create/update/archive/restore/tasks/avatar/skills/env/mcp/copy）并入
+  agent，与新设备动作 start/stop/restart 共存；旧工作区 daemon → workspace daemon，
+  新 daemon 仍是设备 supervisor；旧 update 不接入 agentsbb（它指向 multica-ai/
+  multica 发布仓库并会替换错二进制，待 agentsbb 自更新替代）。共享持久 flag
+  --server-url/--workspace-id/--profile/--debug；version 子命令在 agentsbb 下输出
+  agentsbb 品牌版本；准备辅助进程模式与更新残留清理统一在 agentsbb main 处理。
 
 ## 后续阶段
 
-1. 合并旧 Go CLI 命令（server/cmd/multica）：共用 root cobra，保留旧命令/别名，
-   处理与设备命令同名的 login/agent/daemon/update 等冲突。
+1. 旧 Go CLI 合并已完成（server/internal/legacycli 接入 agentsbb 同一 root）。
 2. 迁移设备 CLI 外围命令：register/pair/login/agents/status/update/start/stop/
    restart/logs/watchdog/install-service/uninstall。
-3. 迁移 Agent 运行层与业务协议：ACP/OpenCode、模型目录、权限、角色推荐、
-   流式会话、卡片与 interactive 协议；用现有 TS 测试样本做 golden test 双跑对比。
+3. ACP/OpenCode serve、指令层、交互卡片与角色推荐已迁移；补 TS 测试样本 golden
+   test 双跑对比与真机端到端验收。
 4. 将 sidecar 单文件 exe 通过 go:embed 打进 Go 主二进制，首次运行释放到缓存目录，
    由 Go 负责生命周期和版本更新；发布流水线按平台产出双架构产物并做灰度。

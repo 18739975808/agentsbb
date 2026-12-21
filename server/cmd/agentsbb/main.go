@@ -28,6 +28,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/devicecli/rongcloudbridge"
 	"github.com/multica-ai/multica/server/internal/devicecli/state"
 	"github.com/multica-ai/multica/server/internal/devicecli/supervisor"
+	"github.com/multica-ai/multica/server/internal/legacycli"
 )
 
 var version = "dev"
@@ -68,6 +69,10 @@ func pairIdempotencyKey(ticket, machineID string) string {
 
 func main() {
 	state.EnsureStateHome()
+	if legacycli.RunPreparationHelperIfRequested() {
+		return
+	}
+	legacycli.CleanupStaleUpdateArtifacts()
 
 	root := &cobra.Command{
 		Use:           "agentsbb",
@@ -599,9 +604,14 @@ func main() {
 	runCmd.Flags().String("ops-agents", "", "ops agent only: comma-separated bound agent names")
 	root.AddCommand(runCmd)
 
+	legacycli.InstallForAgentsBB(root, version, "unknown", "unknown")
+	legacycli.AddWorkspaceAgentCommands(agentCmd)
+
 	if err := root.Execute(); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+		if err != legacycli.ErrSilent() {
+			fmt.Fprintln(os.Stderr, legacycli.FormatError(err))
+		}
+		os.Exit(legacycli.ExitCode(err))
 	}
 }
 
