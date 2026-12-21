@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"time"
+	"unicode"
 
 	deviceapi "github.com/multica-ai/multica/server/internal/devicecli/api"
 	"github.com/multica-ai/multica/server/internal/devicecli/daemon"
@@ -110,7 +111,9 @@ func normalizeReportedAgents(values []string) []string {
 	seen := make(map[string]bool)
 	out := make([]string, 0, len(values))
 	for _, value := range values {
-		for _, part := range strings.Split(value, ",") {
+		for _, part := range strings.FieldsFunc(value, func(r rune) bool {
+			return r == ',' || unicode.IsSpace(r)
+		}) {
 			name := strings.TrimSpace(part)
 			if name == "" || seen[name] {
 				continue
@@ -120,6 +123,17 @@ func normalizeReportedAgents(values []string) []string {
 		}
 	}
 	return out
+}
+
+// explicitAgentsFromCommand mirrors the legacy Commander variadic option
+// `--agents <agents...>`: values may be comma separated, repeated, or passed
+// as multiple space-separated tokens after the flag.
+func explicitAgentsFromCommand(cmd *cobra.Command) []string {
+	values, _ := cmd.Flags().GetStringSlice("agents")
+	if cmd.Flags().Changed("agents") {
+		values = append(values, cmd.Flags().Args()...)
+	}
+	return normalizeReportedAgents(values)
 }
 
 func runUpdateCommand(cmd *cobra.Command, check, force, noRestart bool) error {

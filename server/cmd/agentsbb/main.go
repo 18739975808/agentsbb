@@ -175,7 +175,6 @@ func main() {
 			server, _ := cmd.Flags().GetString("server")
 			name, _ := cmd.Flags().GetString("name")
 			aiType, _ := cmd.Flags().GetString("ai-type")
-			explicitAgents, _ := cmd.Flags().GetStringSlice("agents")
 			noStart, _ := cmd.Flags().GetBool("no-start")
 			server = normalizeServer(server)
 			client := deviceapi.New(server)
@@ -186,7 +185,7 @@ func main() {
 				agentNames = append(agentNames, item.Name)
 			}
 			reportedAgents := agentNames
-			if explicit := normalizeReportedAgents(explicitAgents); len(explicit) > 0 {
+			if explicit := explicitAgentsFromCommand(cmd); len(explicit) > 0 {
 				reportedAgents = explicit
 			}
 			displayName := name
