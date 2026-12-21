@@ -1,7 +1,7 @@
 // Command agentsbb is the Go entrypoint for the AgentsBB CLI refactor.
 //
 // The RongCloud client SDK has no Go port, so the official JS SDK runs in a
-// small sidecar process (packages/agentsbb-cli/src/rongcloud-bridge.ts) and
+// small sidecar process (packages/agentsbb-sidecar/src/rongcloud-bridge.ts) and
 // this binary talks to it over stdin/stdout JSON RPC. Workspace commands from
 // the legacy Go CLI will be merged into this root command in later phases.
 package main
