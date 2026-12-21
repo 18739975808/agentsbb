@@ -57,6 +57,19 @@
   - 单例保护：supervisor.pid/state 检查 + 127.0.0.1:41307 TCP 租约锁（AGENTSBB_ALLOW_DUPLICATE_SUPERVISOR
     可显式放行），锁文件写 supervisor.lock 供 stop/status 发现孤儿进程。
   - run --agent 单 Agent 运行循环仍待下一阶段迁移（当前返回明确错误）。
+- 运行层基础协议与状态存储（Go 侧已实现并单测覆盖）：
+  - protocol：command/command_result/stream_frame 编解码，保持与 Go 服务端字节字段兼容。
+  - chatstream：chat_stream 全量快照帧、activity 详情 160 字瘦身、9KB 以上 wire
+    分块（protocolVersion 2 / 5700 字节 / sha256 / chat_stream_chunk）、chat_stop
+    解析、融云自定义消息类型注册表。
+  - opsscope：运维对象点名解析（标识符边界、入口兜底、多命中不猜）、抬头注入、
+    ops/scope.json 读写（损坏按未锁定处理）。
+  - stores：按节点隔离的 user-models、agent-default-model、agent-sessions、
+    answered-turns、processed-uids 持久化；原子写入、损坏降级、防抖 flush、
+    会话失效原文识别与按会话清理。
+  - runtime：SessionQueue 同会话串行/跨会话并行、队列深度与 busy 丢弃、
+    onDropped 撤销、panic 恢复；会话形态/会话键/运维轮判定；
+    ConnectTransport 取 appKey、空 token 刷新与连接失败刷新重试一次。
 - 旧 Go CLI 合并待处理同名命令语义：agent（旧=工作区智能体管理 / 新=按账号启停）、
   login（旧=登录工作区 / 新=刷新设备 IM token）、daemon（旧=工作区任务守护进程 /
   新=设备 supervisor）、update（旧=multica 更新 / 新=agentsbb 自更新）。确定映射

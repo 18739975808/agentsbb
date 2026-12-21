@@ -1,0 +1,62 @@
+package runtime
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/multica-ai/multica/server/internal/devicecli/state"
+)
+
+type ConnectAPI interface {
+	GetConfig(ctx context.Context) (string, error)
+	RefreshToken(ctx context.Context, nodeID string) (string, error)
+}
+
+type Connector interface {
+	Connect(ctx context.Context, appKey, token string) (string, error)
+}
+
+type ConnectTransportOptions struct {
+	Connector Connector
+	API       ConnectAPI
+	Creds     state.StoredCredentials
+	Logf      func(format string, args ...interface{})
+}
+
+// ConnectTransport resolves the RongCloud appKey/token and connects. If the
+// stored token is empty or the first connect fails, it refreshes the token
+// once and retries a single time.
+func ConnectTransport(ctx context.Context, opts ConnectTransportOptions) error {
+	if opts.Connector == nil || opts.API == nil {
+		return fmt.Errorf("runtime: Connector and API are required")
+	}
+	appKey := opts.Creds.AppKey
+	if appKey == "" {
+		value, err := opts.API.GetConfig(ctx)
+		if err != nil {
+			return err
+		}
+		appKey = value
+	}
+	token := opts.Creds.Token
+	if token == "" {
+		refreshed, err := opts.API.RefreshToken(ctx, opts.Creds.NodeID)
+		if err != nil {
+			return err
+		}
+		token = refreshed
+	}
+	if _, err := opts.Connector.Connect(ctx, appKey, token); err == nil {
+		return nil
+	} else {
+		if opts.Logf != nil {
+			opts.Logf("connect failed, refreshing token once and retrying: %v", err)
+		}
+	}
+	refreshed, err := opts.API.RefreshToken(ctx, opts.Creds.NodeID)
+	if err != nil {
+		return err
+	}
+	_, err = opts.Connector.Connect(ctx, appKey, refreshed)
+	return err
+}
