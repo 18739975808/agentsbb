@@ -13,8 +13,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/signal"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -381,6 +383,70 @@ func main() {
 	}
 	root.AddCommand(agentCmd)
 
+	var startModel, startWorkdir string
+	startCmd := &cobra.Command{
+		Use:           "start",
+		Short:         "Start the background supervisor",
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return daemon.Start(cmd.Context(), daemon.DefaultPaths(), daemon.StartOptions{
+				Model: startModel, Workdir: startWorkdir,
+			}, cmd.OutOrStdout(), cmd.ErrOrStderr())
+		},
+	}
+	startCmd.Flags().StringVar(&startModel, "model", "", "model override passed through to the agent CLI")
+	startCmd.Flags().StringVar(&startWorkdir, "workdir", "", "working directory for agent turns")
+	root.AddCommand(startCmd)
+
+	stopCmd := &cobra.Command{
+		Use:           "stop",
+		Short:         "Stop the background supervisor",
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return daemon.Stop(daemon.DefaultPaths(), cmd.OutOrStdout(), cmd.ErrOrStderr())
+		},
+	}
+	root.AddCommand(stopCmd)
+
+	restartCmd := &cobra.Command{
+		Use:           "restart",
+		Short:         "Restart the background supervisor",
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return daemon.Restart(cmd.Context(), daemon.DefaultPaths(), daemon.StartOptions{
+				Model: startModel, Workdir: startWorkdir,
+			}, cmd.OutOrStdout(), cmd.ErrOrStderr())
+		},
+	}
+	restartCmd.Flags().StringVar(&startModel, "model", "", "model override passed through to the agent CLI")
+	restartCmd.Flags().StringVar(&startWorkdir, "workdir", "", "working directory for agent turns")
+	root.AddCommand(restartCmd)
+
+	var watchdogLoopFlag bool
+	watchdogCmd := &cobra.Command{
+		Use:           "watchdog",
+		Short:         "Start the supervisor only if it is not already running",
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			opts := daemon.StartOptions{Model: startModel, Workdir: startWorkdir}
+			if watchdogLoopFlag {
+				ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+				defer stop()
+				return daemon.WatchdogLoop(ctx, daemon.DefaultPaths(), opts, cmd.OutOrStdout(), cmd.ErrOrStderr())
+			}
+			_, err := daemon.Watchdog(cmd.Context(), daemon.DefaultPaths(), opts, cmd.OutOrStdout(), cmd.ErrOrStderr())
+			return err
+		},
+	}
+	watchdogCmd.Flags().StringVar(&startModel, "model", "", "model override passed through to the agent CLI")
+	watchdogCmd.Flags().StringVar(&startWorkdir, "workdir", "", "working directory for agent turns")
+	watchdogCmd.Flags().BoolVar(&watchdogLoopFlag, "loop", false, "run as a resident watchdog loop")
+	root.AddCommand(watchdogCmd)
+
 	statusCmd := &cobra.Command{
 		Use:           "status",
 		Short:         "Show stored identity and whether the supervisor is running",
@@ -432,23 +498,56 @@ func main() {
 
 	daemonCmd := &cobra.Command{
 		Use:           "daemon <action>",
-		Short:         "Background-supervisor actions: status | logs (start/stop/restart/watchdog/install-service/uninstall pending migration)",
+		Short:         "Background-supervisor actions: start | stop | restart | status | logs | watchdog (install-service/uninstall pending migration)",
 		Args:          cobra.RangeArgs(1, 2),
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			opts := daemon.StartOptions{Model: startModel, Workdir: startWorkdir}
 			switch args[0] {
+			case "start":
+				return daemon.Start(cmd.Context(), daemon.DefaultPaths(), opts, cmd.OutOrStdout(), cmd.ErrOrStderr())
+			case "stop":
+				return daemon.Stop(daemon.DefaultPaths(), cmd.OutOrStdout(), cmd.ErrOrStderr())
+			case "restart":
+				return daemon.Restart(cmd.Context(), daemon.DefaultPaths(), opts, cmd.OutOrStdout(), cmd.ErrOrStderr())
 			case "status":
 				return statusCmd.RunE(cmd, nil)
 			case "logs":
 				return logsCmd.RunE(cmd, nil)
+			case "watchdog":
+				if watchdogLoopFlag {
+					ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+					defer stop()
+					return daemon.WatchdogLoop(ctx, daemon.DefaultPaths(), opts, cmd.OutOrStdout(), cmd.ErrOrStderr())
+				}
+				_, err := daemon.Watchdog(cmd.Context(), daemon.DefaultPaths(), opts, cmd.OutOrStdout(), cmd.ErrOrStderr())
+				return err
 			default:
-				return fmt.Errorf("unknown or not-yet-migrated daemon action '%s'; currently supported: status | logs", args[0])
+				return fmt.Errorf("unknown or not-yet-migrated daemon action '%s'; currently supported: start | stop | restart | status | logs | watchdog", args[0])
 			}
 		},
 	}
+	daemonCmd.Flags().StringVar(&startModel, "model", "", "model override passed through to the agent CLI")
+	daemonCmd.Flags().StringVar(&startWorkdir, "workdir", "", "working directory for agent turns")
 	daemonCmd.Flags().IntVar(&logLines, "lines", 40, "lines to show for daemon logs")
+	daemonCmd.Flags().BoolVar(&watchdogLoopFlag, "loop", false, "watchdog only: run as a resident loop")
 	root.AddCommand(daemonCmd)
+
+	runCmd := &cobra.Command{
+		Use:           "run",
+		Short:         "Connect to RongCloud IM and dispatch agent turns",
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE: func(_ *cobra.Command, _ []string) error {
+			return fmt.Errorf("run runtime is not migrated yet in this Go build; use the existing CLI for now")
+		},
+	}
+	runCmd.Flags().String("agent", "", "agent CLI name; must be discoverable on PATH")
+	runCmd.Flags().String("model", "", "model override passed to the agent CLI")
+	runCmd.Flags().String("ops-suffix", "", "ops agent only: per-agent workdir suffix")
+	runCmd.Flags().String("ops-agents", "", "ops agent only: comma-separated bound agent names")
+	root.AddCommand(runCmd)
 
 	if err := root.Execute(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
