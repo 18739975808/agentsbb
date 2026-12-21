@@ -9,11 +9,11 @@
 
 ## 当前已落地（第一步）
 
-- packages/agentsbb-cli/src/rongcloud-bridge.ts
+- packages/agentsbb-sidecar/src/rongcloud-bridge.ts
   - 基于 @rongcloud/imlib-next 的本地 sidecar；stdin/stdout JSON-lines RPC。
   - 支持 connect/disconnect/sendMessage/sendMessageTo/ping；转发 inbound message
     与 connection 事件；保留已读回执、消息类型注册、串行发送节流、聊天室 join/重试逻辑。
-  - 构建：cd packages/agentsbb-cli && pnpm build:bridge
+  - 构建：pnpm --filter @quukk/agentsbb-sidecar build:bridge
     （复用 scripts/build-exe.mjs 的 Node SEA 单文件打包）。
 - server/internal/devicecli/rongcloudbridge
   - Go 侧 sidecar 管理：启动、就绪等待、RPC、事件通道、退出清理；已通过单元测试。
@@ -175,9 +175,19 @@
     `agentsbb/rongcloud-bridge`，临时文件原子 rename、0755 权限、已存在复用，
     版本更新自动换新文件并清理旧文件；释放失败回落外部查找或保留错误。
     发布流水线（agentsbb-release.yml）为每个矩阵平台构建 Node SEA sidecar 后以
-    tag 编 Go 主二进制，校验 --version 与 doctor 内嵌 sidecar 启动，并同时发布
-    Node SEA 旧产物与 agentsbb-go-* 灰度产物（旧别名不复制 go 产物，旧自更新链路
-    继续走 Node SEA，按设备切换 agentsbb-go-* 即灰度）。
+    tag 编 Go 主二进制，校验 --version 与 doctor 内嵌 sidecar 启动，产物继续沿用
+    agentsbb-* 名称（不再发布 Node SEA 旧 CLI，也不加 go 后缀）；`--version` 输出
+    纯 semver 以兼容既有客户端/升级检查。
+  - 自更新/安装/升级迁移：server/internal/devicecli/selfupdate 复刻 GitHub API +
+    CDN 回退、SHA256SUMS 校验、暂存/原地交换/启动自愈/备份清理；
+    server/internal/devicecli/install 复刻首次运行自安装、PATH 维护、旧名兼容
+    垫片与一次性旧安装接管；`agentsbb update`（--check/--force/--no-restart）
+    支持 GitHub Release 失败时回退服务端 control 升级指令的镜像下载，并在独立
+    进程下重启 supervisor；supervisor 消费 control 快照的 upgrade intent：
+    空闲判定（300s 静默 + 连续 3 次轮询，force 跳过）、waiting_idle/downloading/
+    verifying/restarting/succeeded/failed 分阶段回报、失败回执重投（最多 5 次）、
+    upgrade-inflight.json 自证、`__relaunch` 隐藏命令在旧 supervisor 退出后
+    拉起新版并交接单例锁。
 - 旧 Go CLI 合并：原 server/cmd/multica 拆为可复用 server/internal/legacycli（原
   multica 二进制入口保留为薄封装，原有命令/测试文件迁移），agentsbb 单一二进制
   同时挂载设备端与工作区命令。冲突映射：旧 login → auth login；旧 agent 子命令
@@ -191,9 +201,10 @@
 ## 后续阶段
 
 1. 旧 Go CLI 合并已完成（server/internal/legacycli 接入 agentsbb 同一 root）。
-2. 迁移设备 CLI 外围命令：register/pair/login/agents/status/update/start/stop/
-   restart/logs/watchdog/install-service/uninstall。
+2. 设备 CLI 外围命令 register/pair/login/agents/status/update/start/stop/
+   restart/logs/watchdog/install-service/uninstall 已全部迁入 Go。
 3. ACP/OpenCode serve、指令层、交互卡片与角色推荐已迁移；补 TS 测试样本 golden
    test 双跑对比与真机端到端验收。
-4. sidecar go:embed 释放与双产物发布/灰度通道已落地；后续补按设备/版本的灰度切流
-   与服务端升级目标联动、旧 TS 自更新退场。
+4. sidecar go:embed 释放、发布流水线切换 Go 产物、自更新与 supervisor 服务端
+   升级均已迁入 Go；sidecar 最小构建源与守护脚本已拆到 @quukk/agentsbb-sidecar，
+   旧 TS CLI 代码与配置在发布验证后移除。

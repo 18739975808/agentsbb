@@ -72,11 +72,13 @@ func pairIdempotencyKey(ticket, machineID string) string {
 }
 
 func main() {
+	handleLegacyCompatForwarding()
 	state.EnsureStateHome()
 	if legacycli.RunPreparationHelperIfRequested() {
 		return
 	}
 	legacycli.CleanupStaleUpdateArtifacts()
+	stagedVersion, installNote := runStartupMaintenance()
 
 	root := &cobra.Command{
 		Use:           "agentsbb",
@@ -85,7 +87,7 @@ func main() {
 		SilenceErrors: true,
 	}
 	root.Version = version
-	root.SetVersionTemplate("agentsbb {{.Version}}\n")
+	root.SetVersionTemplate("{{.Version}}\n")
 
 	var bridgePath string
 	root.PersistentFlags().StringVar(&bridgePath, "bridge-path", "", "path to the RongCloud bridge executable (or set AGENTSBB_RONGCLOUD_BRIDGE)")
@@ -607,6 +609,8 @@ func main() {
 	runCmd.Flags().String("ops-suffix", "", "ops agent only: per-agent workdir suffix")
 	runCmd.Flags().String("ops-agents", "", "ops agent only: comma-separated bound agent names")
 	root.AddCommand(runCmd)
+	root.AddCommand(newUpdateCommand())
+	root.AddCommand(newRelaunchCommand())
 
 	legacycli.InstallForAgentsBB(root, version, commit, date)
 	legacycli.AddWorkspaceAgentCommands(agentCmd)
@@ -616,6 +620,19 @@ func main() {
 			fmt.Fprintln(os.Stderr, legacycli.FormatError(err))
 		}
 		os.Exit(legacycli.ExitCode(err))
+	}
+	if installNote != nil && (installNote.Copied || installNote.PathAdded) {
+		what := make([]string, 0, 2)
+		if installNote.Copied {
+			what = append(what, "copied itself to "+installNote.Target)
+		}
+		if installNote.PathAdded {
+			what = append(what, "added it to your user PATH")
+		}
+		fmt.Fprintf(os.Stderr, "\nagentsbb: %s.\nOpen a NEW terminal window and run `agentsbb` from anywhere.\n", strings.Join(what, " and "))
+	}
+	if stagedVersion != "" {
+		fmt.Fprintf(os.Stderr, "\nagentsbb: update %s is now on disk; it takes effect the next time the supervisor starts.\n", stagedVersion)
 	}
 }
 
@@ -711,19 +728,21 @@ func runSupervisorCommand(cmd *cobra.Command, model string) error {
 		}
 	}
 	sup := supervisor.New(supervisor.Options{
-		NodeID:       creds.NodeID,
-		CredentialID: creds.CredentialID,
-		DeviceSecret: creds.DeviceSecret,
-		ServerURL:    normalizedServer,
-		Version:      version,
-		Platform:     platformTag(),
-		Hostname:     hostnameOrUnknown(),
-		InstallDir:   filepath.Dir(exe),
-		Model:        model,
-		API:          client,
-		Spawn:        supervisor.ExecSpawner(exe),
-		Stdout:       cmd.OutOrStdout(),
-		Stderr:       cmd.ErrOrStderr(),
+		NodeID:        creds.NodeID,
+		CredentialID:  creds.CredentialID,
+		DeviceSecret:  creds.DeviceSecret,
+		ServerURL:     normalizedServer,
+		Version:       version,
+		Platform:      platformTag(),
+		Hostname:      hostnameOrUnknown(),
+		InstallDir:    filepath.Dir(exe),
+		Workdir:       cwd,
+		Model:         model,
+		UpgradeTarget: exe,
+		API:           client,
+		Spawn:         supervisor.ExecSpawner(exe),
+		Stdout:        cmd.OutOrStdout(),
+		Stderr:        cmd.ErrOrStderr(),
 		OnStarted: func(agentKeys []string) {
 			stateWritten = true
 			if err := daemon.WriteState(paths, daemon.SupervisorState{

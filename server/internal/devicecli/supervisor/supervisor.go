@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"sort"
 	"strings"
 	"sync"
@@ -35,6 +36,7 @@ type API interface {
 	FetchDeviceNodes(ctx context.Context, nodeID, credentialID, secret string) ([]deviceapi.AgentCredential, error)
 	BindDeviceAgents(ctx context.Context, nodeID, credentialID, secret string, agents []string) error
 	FetchDeviceControl(ctx context.Context, nodeID, credentialID, secret string, report deviceapi.DeviceControlReport) (deviceapi.DeviceControlSnapshot, error)
+	ReportDeviceUpgrade(ctx context.Context, nodeID, credentialID, secret string, report deviceapi.DeviceUpgradeReport) error
 }
 
 type Child interface {
@@ -71,8 +73,13 @@ type Options struct {
 	Platform               string
 	Hostname               string
 	InstallDir             string
+	Workdir                string
 	PermissionSnapshotPath string
 	Model                  string
+	UpgradeTarget          string
+	UpgradeInflightPath    string
+	UpgradeHTTPClient      *http.Client
+	Relaunch               func(target string, waitPID int, model, workdir string) error
 	API                    API
 	Spawn                  SpawnFunc
 	Discover               func() []agents.AgentInfo
@@ -86,6 +93,9 @@ type Options struct {
 	restartBaseDelay     time.Duration
 	restartSlowLaneDelay time.Duration
 	healthyUptime        time.Duration
+	upgradeIdle          time.Duration
+	upgradeQuietPolls    int
+	upgradeReportRetries int
 }
 
 type managedAgent struct {
@@ -117,6 +127,15 @@ type Supervisor struct {
 	stopping            bool
 	stopOnce            sync.Once
 	permissionSignature string
+	lastActivityAt      int64
+	shutdownCh          chan struct{}
+	shutdownOnce        sync.Once
+	upgradeMu           sync.Mutex
+	upgrading           bool
+	claimedGeneration   int
+	waitingGeneration   int
+	quietPolls          int
+	pendingReports      map[int]pendingUpgradeReport
 }
 
 func New(opts Options) *Supervisor {
@@ -141,7 +160,21 @@ func New(opts Options) *Supervisor {
 	if opts.healthyUptime <= 0 {
 		opts.healthyUptime = HealthyUptime
 	}
-	return &Supervisor{opts: opts, agents: map[string]*managedAgent{}}
+	if opts.upgradeIdle <= 0 {
+		opts.upgradeIdle = DefaultUpgradeIdle
+	}
+	if opts.upgradeQuietPolls <= 0 {
+		opts.upgradeQuietPolls = DefaultUpgradeQuietPolls
+	}
+	if opts.upgradeReportRetries <= 0 {
+		opts.upgradeReportRetries = DefaultUpgradeReportRetries
+	}
+	s := &Supervisor{
+		opts: opts, agents: map[string]*managedAgent{},
+		shutdownCh: make(chan struct{}), pendingReports: map[int]pendingUpgradeReport{},
+	}
+	s.markActivity()
+	return s
 }
 
 // RestartDelay returns the backoff delay for the Nth consecutive restart.
@@ -339,9 +372,12 @@ func (s *Supervisor) Run(ctx context.Context) error {
 
 	ticker := time.NewTicker(s.opts.PollInterval)
 	defer ticker.Stop()
+	go s.finishInflightUpgrade()
 	for {
 		select {
 		case <-ctx.Done():
+			return nil
+		case <-s.shutdownCh:
 			return nil
 		case <-ticker.C:
 			s.pollOnce(ctx)
@@ -437,6 +473,7 @@ func (s *Supervisor) snapshotEntriesLocked() []SnapshotEntry {
 }
 
 func (s *Supervisor) pollOnce(ctx context.Context) {
+	s.flushPendingReports()
 	s.mu.Lock()
 	observed := ObservedAgentStates(s.snapshotEntriesLocked(), s.bound)
 	s.mu.Unlock()
@@ -447,11 +484,13 @@ func (s *Supervisor) pollOnce(ctx context.Context) {
 	}
 	s.applyPermissionSnapshot(snapshot)
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.stopping {
+		s.mu.Unlock()
 		return
 	}
 	s.applyControlStatesLocked(controlIntents(snapshot))
+	s.mu.Unlock()
+	s.handleUpgradeIntent(snapshot.Upgrade)
 }
 
 func (s *Supervisor) applyPermissionSnapshot(control deviceapi.DeviceControlSnapshot) {
@@ -595,8 +634,8 @@ func (s *Supervisor) launchLocked(entry *managedAgent) {
 	spec := ChildSpec{
 		Agent: entry.agentType, Key: entry.key, RunArgs: append([]string(nil), entry.runArgs...),
 		Creds: entry.creds, Env: env,
-		Stdout: &prefixWriter{prefix: "[" + entry.key + "] ", w: s.opts.Stdout},
-		Stderr: &prefixWriter{prefix: "[" + entry.key + "] ", w: s.opts.Stderr},
+		Stdout: &prefixWriter{prefix: "[" + entry.key + "] ", w: s.opts.Stdout, onWrite: s.markActivity},
+		Stderr: &prefixWriter{prefix: "[" + entry.key + "] ", w: s.opts.Stderr, onWrite: s.markActivity},
 	}
 	child, err := s.opts.Spawn(context.Background(), spec)
 	if err != nil {
@@ -611,6 +650,7 @@ func (s *Supervisor) launchLocked(entry *managedAgent) {
 	entry.stopRequested = false
 	entry.state = "running"
 	entry.startedAt = time.Now()
+	s.markActivity()
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
@@ -680,12 +720,16 @@ func (s *Supervisor) shutdown() {
 }
 
 type prefixWriter struct {
-	prefix string
-	w      io.Writer
-	mu     sync.Mutex
+	prefix  string
+	w       io.Writer
+	mu      sync.Mutex
+	onWrite func()
 }
 
 func (p *prefixWriter) Write(data []byte) (int, error) {
+	if p.onWrite != nil {
+		p.onWrite()
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	_, err := p.w.Write(append([]byte(p.prefix), data...))

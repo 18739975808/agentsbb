@@ -249,11 +249,16 @@ func windowsWatchdogScript(exe, logPath string) string {
 }
 
 func InstallService(paths Paths, opts StartOptions, out, errOut io.Writer) error {
-	workdir, err := resolveWorkdir(opts.Workdir)
+	exe, err := os.Executable()
 	if err != nil {
 		return err
 	}
-	exe, err := os.Executable()
+	return InstallServiceForExe(paths, opts, exe, out, errOut)
+}
+
+// InstallServiceForExe registers autostart for a specific executable path.
+func InstallServiceForExe(paths Paths, opts StartOptions, exe string, out, errOut io.Writer) error {
+	workdir, err := resolveWorkdir(opts.Workdir)
 	if err != nil {
 		return err
 	}

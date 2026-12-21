@@ -220,8 +220,8 @@ func runAgentRuntimeCommand(cmd *cobra.Command, agentName, model, opsSuffix, ops
 			}
 			return &devruntime.UploadedArtifact{URL: result.URL, Name: name, Size: result.Size, Type: contentType}, nil
 		},
-		NodeVersion:     version,
-		MachineOps:      machineOps, OpsBoundAgents: opsBoundAgents,
+		NodeVersion: version,
+		MachineOps:  machineOps, OpsBoundAgents: opsBoundAgents,
 		UserModels: userModels, AgentSessions: agentSessions,
 		AgentDefaultModel: deviceModel, AnsweredTurns: answeredTurns,
 		PermissionNodeID: creds.NodeID,

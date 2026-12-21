@@ -102,6 +102,15 @@ func prepareLog(paths Paths) (string, error) {
 }
 
 func Start(_ context.Context, paths Paths, opts StartOptions, out, errOut io.Writer) error {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	return StartExe(paths, opts, exe, out, errOut)
+}
+
+// StartExe starts a detached background supervisor using an explicit binary.
+func StartExe(paths Paths, opts StartOptions, exe string, out, errOut io.Writer) error {
 	if running := FindLiveSupervisor(paths); running != nil {
 		fmt.Fprintf(out, "already running: supervisor PID %d", running.PID)
 		if running.State != nil && len(running.State.Agents) > 0 {
@@ -124,10 +133,6 @@ func Start(_ context.Context, paths Paths, opts StartOptions, out, errOut io.Wri
 		return err
 	}
 	defer logFile.Close()
-	exe, err := os.Executable()
-	if err != nil {
-		return err
-	}
 	args := []string{"run"}
 	if opts.Model != "" {
 		args = append(args, "--model", opts.Model)
@@ -244,6 +249,14 @@ func Restart(ctx context.Context, paths Paths, opts StartOptions, out, errOut io
 	}
 	time.Sleep(time.Second)
 	return Start(ctx, paths, opts, out, errOut)
+}
+
+// ForceStopPID forcibly terminates a process and waits briefly for it to exit.
+func ForceStopPID(pid int) {
+	if pid <= 0 || pid == os.Getpid() {
+		return
+	}
+	stopProcess(pid)
 }
 
 func Watchdog(ctx context.Context, paths Paths, opts StartOptions, out, errOut io.Writer) (bool, error) {

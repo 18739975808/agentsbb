@@ -68,13 +68,15 @@ func (c *fakeChild) Stop() error {
 }
 
 type fakeAPI struct {
-	mu        sync.Mutex
-	bindCalls [][]string
-	nodes     []deviceapi.AgentCredential
-	snapshot  deviceapi.DeviceControlSnapshot
-	pollErr   error
-	reports   []deviceapi.DeviceControlReport
-	pollCount int
+	mu         sync.Mutex
+	bindCalls  [][]string
+	nodes      []deviceapi.AgentCredential
+	snapshot   deviceapi.DeviceControlSnapshot
+	pollErr    error
+	reports    []deviceapi.DeviceControlReport
+	upgrades   []deviceapi.DeviceUpgradeReport
+	upgradeErr error
+	pollCount  int
 }
 
 func (f *fakeAPI) BindDeviceAgents(_ context.Context, _, _, _ string, list []string) error {
@@ -122,6 +124,19 @@ func (f *fakeAPI) setPollErr(err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.pollErr = err
+}
+
+func (f *fakeAPI) ReportDeviceUpgrade(_ context.Context, _, _, _ string, report deviceapi.DeviceUpgradeReport) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.upgrades = append(f.upgrades, report)
+	return f.upgradeErr
+}
+
+func (f *fakeAPI) upgradeReports() []deviceapi.DeviceUpgradeReport {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]deviceapi.DeviceUpgradeReport(nil), f.upgrades...)
 }
 
 func (f *fakeAPI) polls() int {
