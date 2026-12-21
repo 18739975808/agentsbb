@@ -944,6 +944,7 @@ func (d *Dispatcher) handleCommand(ctx context.Context, msg InboundIMMessage) er
 		heartbeat:        TurnNeedsHeartbeat(venue),
 		yourTurnFrom:     msg.FromUserID,
 		fsRestricted:     fsGate.Restricted,
+		terse:            venue != VenuePrivate,
 		fallback: func(out string) error {
 			result, _ := protocol.EncodeCommandResult(cmd.RequestID, protocol.ResultKindText, map[string]interface{}{"content": out})
 			return d.send(ctx, replyTo, "command", result)
@@ -1076,6 +1077,7 @@ type streamTurnRequest struct {
 	heartbeat        bool
 	yourTurnFrom     string
 	fsRestricted     bool
+	terse            bool
 	behaviorPrompt   string
 	fallback         func(out string) error
 	onError          func(errMsg string) error
@@ -1184,6 +1186,7 @@ func (d *Dispatcher) runStreamedTurn(ctx context.Context, req streamTurnRequest)
 				ExecPath: d.deps.ExecPath, AgentName: d.deps.AgentName, AgentIdentity: d.deps.AgentIdentity,
 				Prompt: req.prompt, Model: req.model, SessionKey: req.sessionKey, ResumeSessionID: resumeID,
 				Cwd: d.deps.Cwd, FsRestricted: req.fsRestricted, BehaviorPrompt: req.behaviorPrompt,
+				Terse: req.terse,
 			})
 		})
 		if err != nil {
@@ -1283,6 +1286,7 @@ func (d *Dispatcher) runStreamedTurn(ctx context.Context, req streamTurnRequest)
 				ExecPath: d.deps.ExecPath, AgentName: d.deps.AgentName, AgentIdentity: d.deps.AgentIdentity,
 				Prompt: currentPrompt, Model: req.model, SessionKey: req.sessionKey, ResumeSessionID: resumeID,
 				Cwd: d.deps.Cwd, FsRestricted: req.fsRestricted, BehaviorPrompt: req.behaviorPrompt,
+				Terse:            req.terse,
 				OnChunk:          func(delta string) { sendDelta(delta, "", nil) },
 				OnReasoningChunk: func(chunk string) { sendDelta("", chunk, nil) },
 				OnActivity:       func(steps []activity.Step) { sendDelta("", "", steps) },

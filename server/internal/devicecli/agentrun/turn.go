@@ -167,8 +167,8 @@ func RunAgentTurn(ctx context.Context, opts TurnOptions) (string, error) {
 	if opts.Cwd != "" {
 		cmd.Dir = opts.Cwd
 	}
-	if opts.Env != nil {
-		cmd.Env = opts.Env
+	if env := applyTurnInstructions(opts); env != nil {
+		cmd.Env = env
 	}
 	if attr := hiddenWindowAttr(); attr != nil {
 		cmd.SysProcAttr = attr

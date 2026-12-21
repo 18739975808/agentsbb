@@ -409,6 +409,33 @@ func TestDispatcherFastCommandsAndRecovery(t *testing.T) {
 	}
 }
 
+func TestDispatcherYourTurnTerseOnlyOutsidePrivate(t *testing.T) {
+	h := newDispatcherHarness(t)
+	h.runner.fn = func(_ context.Context, _ agentrun.TurnOptions) (string, error) { return "ok", nil }
+	discussion, _ := protocol.EncodeCommand("req-discussion-terse", "discussion", "your_turn", map[string]interface{}{
+		"conversation_type": float64(3), "chatroom_id": "room-1", "role_prompt": "你是群成员",
+	})
+	if err := h.dispatch.Handle(context.Background(), InboundIMMessage{
+		ObjectName: "command", FromUserID: "node-1", Content: discussion,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if call := h.runner.call(0); !call.Terse {
+		t.Fatalf("group turn should be terse: %+v", call)
+	}
+	private, _ := protocol.EncodeCommand("req-private-terse", "discussion", "your_turn", map[string]interface{}{
+		"conversation_type": float64(1), "chatroom_id": "user-1",
+	})
+	if err := h.dispatch.Handle(context.Background(), InboundIMMessage{
+		ObjectName: "command", FromUserID: "node-1", Content: private,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if call := h.runner.call(1); call.Terse {
+		t.Fatalf("private turn should not be terse: %+v", call)
+	}
+}
+
 func TestDispatcherAutoContinuation(t *testing.T) {
 	h := newDispatcherHarness(t)
 	calls := 0

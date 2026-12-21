@@ -129,7 +129,7 @@
     描述/原问题与全部选项）；流式路径识别 running 的原生 question/ask_user 工具
     入参转选择卡片并中止轮次；私聊按 Agent 类型在行为提示中追加操作确认/提问协议
     （ACP 类仅追加提问协议）。暂未接入 ACP 协议级权限回调（registerPermission
-    protocol 模式）与指令层文件落盘。
+    protocol 模式）。
   - 产物采集与上报：artifacts 包在回合前后对工作目录拍快照取差集（递归深度 4、
     条目预算 4000、忽略依赖/构建/隐藏目录与 cm-revise 临时文件、按扩展名筛选、
     单文件 25MB 上限、mtime 1ms 容差、按修改时间倒序最多 8 个）；runtime 回合
@@ -137,7 +137,15 @@
     占位兜底；上传成功后向会话发送 file_message 气泡（protocol_version/node_id/
     file），上传失败只记日志不影响回复；cmd/agentsbb 接入 POST /api/claw/node-files
     multipart 上传并携带设备凭据。
-    其余未迁移：ACP、opencode serve、指令层行为规范注入（Codex/opencode 文件）。
+  - 指令层行为注入：Codex 的 `$CODEX_HOME/AGENTS.md` 行为规范标记块合并/就地
+    替换/空串摘除与旧品牌标记归一（用户原有内容保留，失败静默）；opencode
+    派生设备配置（发现用户配置源，剔除 plugin/mcp、small_model 对齐、instructions
+    去重追加行为规范文件、fsRestricted 写 permission/tools 双套禁用键、
+    noInteractiveTools 关闭 question/ask_user、lean/terse 覆写 1.x/2.x build
+    提示、lean 关闭选中模型 reasoning、按 agent/lean/terse 独立文件落盘并以
+    OPENCODE_CONFIG 注入子进程环境）；your_turn 非私聊轮次向 Agent 传 Terse。
+    其余未迁移：Codex 输出风格段与冷启动自愈、ACP、opencode serve、旧 CLI 合并、
+    sidecar 内置打包。
 - 旧 Go CLI 合并待处理同名命令语义：agent（旧=工作区智能体管理 / 新=按账号启停）、
   login（旧=登录工作区 / 新=刷新设备 IM token）、daemon（旧=工作区任务守护进程 /
   新=设备 supervisor）、update（旧=multica 更新 / 新=agentsbb 自更新）。确定映射
