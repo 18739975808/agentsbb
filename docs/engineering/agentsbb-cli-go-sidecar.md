@@ -75,6 +75,15 @@
     绕过会话队列，chat_stop 撤销同会话排队消息；队列满回 agent_busy failed 帧、
     排队被撤销回 cancelled 帧；协议请求解析（model catalog、default model、
     runtime recovery 严格字段白名单）与新开会话指令识别。
+- Agent CLI 输出与模型参数基础层：
+  - agentstream：JSONL 事件增量解析（Claude/qwen/codebuddy、Codex、opencode、
+    hermes、pi/omp、kimi、cursor-agent、dsh v1、agy、grok、reasonix、mcode、
+    traecli/qodercli 宽松思考匹配）；最终正文权威全文提取与回退顺序；
+    session_id 提取、快照行判定、硬中止 partialText 防事件流泄漏、ANSI 剥离、
+    不完整 UTF-8 尾部裁剪。
+  - agentrun：模型路由拆分、按 agent 生成模型参数（含 grok 连字符 id 双射、
+    qwen/claude/agy/cursor 裸 id 剥离、codex/hermes/zeroclaw 提供商拆分、
+    codebuddy --port 0、无策略 agent 不注入）、思考流能力集合。
 - 旧 Go CLI 合并待处理同名命令语义：agent（旧=工作区智能体管理 / 新=按账号启停）、
   login（旧=登录工作区 / 新=刷新设备 IM token）、daemon（旧=工作区任务守护进程 /
   新=设备 supervisor）、update（旧=multica 更新 / 新=agentsbb 自更新）。确定映射
