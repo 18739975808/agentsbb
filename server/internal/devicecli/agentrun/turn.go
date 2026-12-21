@@ -42,6 +42,8 @@ type TurnOptions struct {
 	Cwd             string
 	BehaviorPrompt  string
 	FsRestricted    bool
+	Lean            bool
+	Terse           bool
 	Timeout         time.Duration
 	// Env nil inherits the device environment; non-nil replaces it.
 	Env              []string

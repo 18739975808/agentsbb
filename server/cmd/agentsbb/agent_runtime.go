@@ -191,6 +191,7 @@ func runAgentRuntimeCommand(cmd *cobra.Command, agentName, model, opsSuffix, ops
 		AgentName: execAgentName, AgentIdentity: identity,
 		ExecPath: execPath, Cwd: cwd, RunModel: model,
 		ReviseSourceDir: cwd,
+		NodeVersion:     version,
 		MachineOps:      machineOps, OpsBoundAgents: opsBoundAgents,
 		UserModels: userModels, AgentSessions: agentSessions,
 		AgentDefaultModel: deviceModel, AnsweredTurns: answeredTurns,

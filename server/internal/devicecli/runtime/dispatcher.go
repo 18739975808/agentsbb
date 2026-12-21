@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	stdruntime "runtime"
 	"strings"
 	"sync"
 	"time"
@@ -58,6 +59,7 @@ type DispatcherDeps struct {
 	LoadModelCatalog   func(ctx context.Context, force bool) (defaultModel interface{}, providers []interface{}, err error)
 	PermissionNodeID   string
 	PermissionSnapshot func() *permissions.Snapshot
+	NodeVersion        string
 	Now                func() time.Time
 	Logf               func(format string, args ...interface{})
 }
@@ -85,6 +87,9 @@ type Dispatcher struct {
 	gateNoticeLastSentAt map[string]int64
 	loggedGateReasons    map[string]bool
 	htmlCards            map[string]htmlCardEntry
+	startedAt            time.Time
+	answeredTitleIDs     map[string]bool
+	answeredTitleOrder   []string
 }
 
 func NewDispatcher(deps DispatcherDeps) *Dispatcher {
@@ -100,7 +105,8 @@ func NewDispatcher(deps DispatcherDeps) *Dispatcher {
 	return &Dispatcher{
 		deps: deps, activeStreams: map[string]*activeStream{},
 		gateNoticeLastSentAt: map[string]int64{}, loggedGateReasons: map[string]bool{},
-		htmlCards: map[string]htmlCardEntry{},
+		htmlCards: map[string]htmlCardEntry{}, startedAt: deps.Now(),
+		answeredTitleIDs: map[string]bool{},
 	}
 }
 
@@ -580,7 +586,148 @@ func (d *Dispatcher) handleAgentDefaultModel(ctx context.Context, msg InboundIMM
 	return d.send(ctx, msg.FromUserID, "command", string(data))
 }
 
+func (d *Dispatcher) handleDeviceStatus(ctx context.Context, msg InboundIMMessage, req *DeviceStatusRequest) error {
+	now := d.deps.Now()
+	if IsStaleDeviceStatusRequest(req, now.UnixMilli()) {
+		d.logf("device status: skipping stale request %s", req.RequestID)
+		return nil
+	}
+	table := map[string]string{}
+	if d.deps.AgentSessions != nil {
+		table = d.deps.AgentSessions.Snapshot()
+	}
+	sessions := SessionsFromTable(table)
+	var mem stdruntime.MemStats
+	stdruntime.ReadMemStats(&mem)
+	uptime := now.Sub(d.startedAt).Seconds()
+	diagnostics := BuildRuntimeDiagnostics(os.Getpid(), uptime, float64(mem.Sys), d.deps.AgentName, len(sessions))
+	report := BuildDeviceStatusReport(req, DeviceStatusSnapshot{
+		Version: d.deps.NodeVersion, AgentName: d.deps.AgentName,
+		Sessions: sessions, Diagnostics: diagnostics,
+	}, now.UnixMilli())
+	if err := d.send(ctx, msg.FromUserID, "command", report); err != nil {
+		return err
+	}
+	d.logf("device status: answered %s (%d session(s))", req.RequestID, len(sessions))
+	return nil
+}
+
+func (d *Dispatcher) handleTitleSummarize(ctx context.Context, msg InboundIMMessage, cmd *protocol.CommandContent) error {
+	req := ParseTitleSummarizeRequest(cmd)
+	if req == nil {
+		return nil
+	}
+	now := d.deps.Now()
+	if req.HasTimestamp {
+		age := now.UnixMilli() - req.Timestamp
+		if age > StaleTitleSummarizeRequest.Milliseconds() {
+			d.logf("title summarize: skipping stale request %s (%dms old)", req.RequestID, age)
+			return nil
+		}
+	}
+	d.mu.Lock()
+	answered := d.answeredTitleIDs[req.RequestID]
+	d.mu.Unlock()
+	if answered {
+		d.logf("title summarize: skipping replayed request %s", req.RequestID)
+		return nil
+	}
+	start := now
+	fsGate := permissions.FsRestrictionFor(d.permissionSnapshot(), d.agentIdentity())
+	out, err := d.deps.Runner.Run(ctx, agentrun.TurnOptions{
+		ExecPath: d.deps.ExecPath, AgentName: d.deps.AgentName, AgentIdentity: d.deps.AgentIdentity,
+		Prompt: BuildTitleSummarizePrompt(req), Model: d.effectiveModel(req.Model),
+		Cwd: d.deps.Cwd, FsRestricted: fsGate.Restricted,
+		Timeout: time.Duration(req.TimeoutMs) * time.Millisecond, Lean: true,
+	})
+	elapsed := d.deps.Now().Sub(start).Milliseconds()
+	var reply string
+	if err != nil {
+		message := err.Error()
+		if message == "" {
+			message = "agent turn failed"
+		}
+		d.logf("title summarize: agent turn failed for %s: %s", req.RequestID, message)
+		reply = BuildTitleSummarizeError(req.RequestID, message, &elapsed)
+	} else if title, ok := ParseTitleOutput(out); ok {
+		reply = BuildTitleSummarizeResponse(req.RequestID, title, &elapsed)
+		d.logf("title summarize: answered %s with %q in %dms", req.RequestID, title, elapsed)
+	} else {
+		reply = BuildTitleSummarizeError(req.RequestID, "title summary invalid", &elapsed)
+	}
+	if err := d.send(ctx, msg.FromUserID, "command", reply); err != nil {
+		return err
+	}
+	d.mu.Lock()
+	if !d.answeredTitleIDs[req.RequestID] {
+		d.answeredTitleIDs[req.RequestID] = true
+		d.answeredTitleOrder = append(d.answeredTitleOrder, req.RequestID)
+	}
+	for len(d.answeredTitleOrder) > 256 {
+		oldest := d.answeredTitleOrder[0]
+		d.answeredTitleOrder = d.answeredTitleOrder[1:]
+		delete(d.answeredTitleIDs, oldest)
+	}
+	d.mu.Unlock()
+	return nil
+}
+
+func (d *Dispatcher) handleDiscussionCancel(ctx context.Context, msg InboundIMMessage, cancel *DiscussionCancelRequest) error {
+	d.mu.Lock()
+	var candidates []*activeStream
+	for _, stream := range d.activeStreams {
+		switch {
+		case cancel.TargetRequestID != "":
+			if stream.requestMessageID == cancel.TargetRequestID {
+				candidates = append(candidates, stream)
+			}
+		case cancel.ChatroomID != "":
+			if stream.conversationID == cancel.ChatroomID {
+				candidates = append(candidates, stream)
+			}
+		default:
+			if stream.conversationType != 1 {
+				candidates = append(candidates, stream)
+			}
+		}
+	}
+	alreadyTerminal := false
+	if len(candidates) == 0 && cancel.TargetRequestID != "" && d.deps.AnsweredTurns != nil {
+		_, alreadyTerminal = d.deps.AnsweredTurns.Get(cancel.TargetRequestID)
+	}
+	for _, stream := range candidates {
+		stream.quietAbort = true
+	}
+	d.mu.Unlock()
+	for _, stream := range candidates {
+		stream.cancel()
+	}
+	result := "not_started"
+	if len(candidates) > 0 {
+		result = "cancelled"
+	} else if alreadyTerminal {
+		result = "already_terminal"
+	}
+	abortedID := ""
+	if len(candidates) > 0 {
+		abortedID = candidates[0].requestMessageID
+	}
+	ack := BuildDiscussionCancelAck(cancel, DiscussionCancelAckOptions{
+		SelfUserID: d.deps.SelfUserID, AbortedRequestID: abortedID, Result: result,
+		Now: d.deps.Now().UnixMilli(),
+	})
+	if err := d.send(ctx, msg.FromUserID, "command", ack); err != nil {
+		d.logf("discussion_cancel: ack send failed: %v", err)
+	}
+	d.logf("discussion_cancel: result=%s discussion=%s room=%s target_req=%s aborted=%s",
+		result, cancel.DiscussionID, cancel.ChatroomID, cancel.TargetRequestID, abortedID)
+	return nil
+}
+
 func (d *Dispatcher) handleCommand(ctx context.Context, msg InboundIMMessage) error {
+	if req := ParseDeviceStatusRequest(msg.Content); req != nil {
+		return d.handleDeviceStatus(ctx, msg, req)
+	}
 	if req := ParseModelCatalogRequest(msg.Content); req != nil {
 		return d.handleModelCatalog(ctx, msg, req)
 	}
@@ -590,9 +737,15 @@ func (d *Dispatcher) handleCommand(ctx context.Context, msg InboundIMMessage) er
 	if req := ParseRuntimeRecoveryRequest(msg.Content); req != nil {
 		return d.HandleRuntimeRecovery(ctx, msg, req)
 	}
+	if cancel := ParseDiscussionCancelRequest(msg.Content); cancel != nil {
+		return d.handleDiscussionCancel(ctx, msg, cancel)
+	}
 	cmd := protocol.DecodeCommandContent(msg.Content)
 	if cmd == nil || cmd.Service != "discussion" {
 		return nil
+	}
+	if cmd.Action == TitleSummarizeAction {
+		return d.handleTitleSummarize(ctx, msg, cmd)
 	}
 	if cmd.Action == "reset_session" {
 		convID := firstNonEmptyParam(cmd.Params, "conversation_id", "chatroom_id", "chatroomId", "group_id", "groupId")

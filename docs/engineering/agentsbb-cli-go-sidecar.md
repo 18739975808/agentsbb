@@ -113,8 +113,13 @@
     HTML 修订提示词与超长时落盘路径；权限/提问标记解析与剥离、原生问题工具入参
     解析、权限与提问卡片、ACP 选项映射。dispatcher 已接入 HTML 卡片交付与
     card_action html_revise 修订（含卡片归属校验、超 8000 字符自动落盘并清理）。
-    暂未迁移 ACP、opencode serve、权限/提问 pending 交互回灌、角色推荐、标题总结、
-    设备状态/讨论取消指令、指令层行为规范注入与产物上传。
+  - 指令处理：device_status_request 状态回报（PID/运行时长/内存/会话表/诊断，
+    过期请求跳过，顶层 data 与字符串 content 双写）；summarize_title 标题回合
+    （20s 默认/5s~60s 超时预算、去重、10 字标题清洗、command_result 回执）；
+    discussion_cancel v2/v3 解析、按目标轮次/房间/非私聊定位并取消活动流、
+    discussion_cancel_ack（cancelled/already_terminal/not_started）。
+    暂未迁移 ACP、opencode serve、权限/提问 pending 交互回灌、角色推荐、
+    指令层行为规范注入与产物上传。
 - 旧 Go CLI 合并待处理同名命令语义：agent（旧=工作区智能体管理 / 新=按账号启停）、
   login（旧=登录工作区 / 新=刷新设备 IM token）、daemon（旧=工作区任务守护进程 /
   新=设备 supervisor）、update（旧=multica 更新 / 新=agentsbb 自更新）。确定映射
