@@ -65,6 +65,9 @@ func TestBridgeRPCAndEvents(t *testing.T) {
 	if err != nil || selfID != "bot-1" {
 		t.Fatalf("connect = %q, %v", selfID, err)
 	}
+	if got := b.SelfUserID(); got != "bot-1" {
+		t.Fatalf("SelfUserID = %q, want bot-1", got)
+	}
 	select {
 	case msg := <-b.Messages():
 		if msg.ObjectName != "RC:TxtMsg" || msg.FromUserID != "user-1" || msg.TargetID != "bot-1" || msg.ConversationType != 1 || msg.MessageUID != "m-1" {

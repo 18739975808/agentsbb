@@ -1,0 +1,229 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/multica-ai/multica/server/internal/devicecli/agents"
+	deviceapi "github.com/multica-ai/multica/server/internal/devicecli/api"
+	"github.com/multica-ai/multica/server/internal/devicecli/rongcloudbridge"
+	devruntime "github.com/multica-ai/multica/server/internal/devicecli/runtime"
+	"github.com/multica-ai/multica/server/internal/devicecli/state"
+	"github.com/multica-ai/multica/server/internal/devicecli/stores"
+)
+
+type bridgeLoopTransport struct {
+	bridge     *rongcloudbridge.Bridge
+	selfUserID string
+	inbound    chan devruntime.InboundIMMessage
+}
+
+func (t *bridgeLoopTransport) pump() {
+	defer close(t.inbound)
+	for {
+		select {
+		case <-t.bridge.Done():
+			return
+		case msg, ok := <-t.bridge.Messages():
+			if !ok {
+				return
+			}
+			converted := devruntime.InboundIMMessage{
+				ObjectName: msg.ObjectName, FromUserID: msg.FromUserID, ToUserID: msg.ToUserID,
+				TargetID: msg.TargetID, ConversationType: msg.ConversationType,
+				Content: msg.Content, MessageUID: msg.MessageUID,
+			}
+			select {
+			case t.inbound <- converted:
+			case <-t.bridge.Done():
+				return
+			}
+		}
+	}
+}
+
+func (t *bridgeLoopTransport) Messages() <-chan devruntime.InboundIMMessage { return t.inbound }
+func (t *bridgeLoopTransport) SelfUserID() string                           { return t.selfUserID }
+
+func (t *bridgeLoopTransport) SendMessage(ctx context.Context, toUserID, objectName, content string) error {
+	return t.bridge.SendPrivate(ctx, toUserID, objectName, content)
+}
+
+func (t *bridgeLoopTransport) SendMessageTo(ctx context.Context, conversationType int, targetID, objectName, content string) error {
+	return t.bridge.SendMessageTo(ctx, conversationType, targetID, objectName, content)
+}
+
+func validOpsSuffix(suffix string) bool {
+	if suffix == "" {
+		return false
+	}
+	for _, r := range suffix {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func findAgentExecutable(discovered []agents.AgentInfo, name string) string {
+	for _, info := range discovered {
+		if info.Name == name {
+			return info.Path
+		}
+	}
+	return ""
+}
+
+func runAgentRuntimeCommand(cmd *cobra.Command, agentName, model, opsSuffix, opsAgents string) error {
+	creds, err := loadDeviceCredentials()
+	if err != nil {
+		return err
+	}
+	if creds == nil {
+		return errors.New("no credentials; run agentsbb register or pair first")
+	}
+	if creds.CredentialID == "" || creds.DeviceSecret == "" {
+		return errors.New("no machine device credential; run agentsbb pair on this device first")
+	}
+
+	discovered := agents.Discover(nil)
+	execPath := ""
+	execAgentName := agentName
+	identity := agentName
+	cwd := ""
+	machineOps := false
+	var opsBoundAgents []string
+	if agentName == "ops" {
+		execAgentName = "opencode"
+		identity = "ops"
+		execPath = findAgentExecutable(discovered, "opencode")
+		if execPath == "" {
+			return errors.New("agent CLI opencode not found on PATH; install opencode before starting ops")
+		}
+		base := filepath.Join(state.StateHome(), "ops")
+		if opsSuffix != "" {
+			if !validOpsSuffix(opsSuffix) {
+				return fmt.Errorf("invalid --ops-suffix %q: only [A-Za-z0-9_-] allowed", opsSuffix)
+			}
+			cwd = filepath.Join(base, opsSuffix)
+		} else {
+			cwd = base
+			machineOps = true
+			for _, name := range strings.Split(opsAgents, ",") {
+				if trimmed := strings.TrimSpace(name); trimmed != "" {
+					opsBoundAgents = append(opsBoundAgents, trimmed)
+				}
+			}
+		}
+		if err := os.MkdirAll(cwd, 0o755); err != nil {
+			return fmt.Errorf("create ops workdir: %w", err)
+		}
+	} else {
+		execPath = findAgentExecutable(discovered, agentName)
+		if execPath == "" {
+			return fmt.Errorf("agent CLI %s not found on PATH; run agentsbb agents", agentName)
+		}
+	}
+
+	bridgePath, _ := cmd.Root().PersistentFlags().GetString("bridge-path")
+	bridge, err := rongcloudbridge.Start(context.Background(), rongcloudbridge.Options{
+		BinaryPath: bridgePath, Stderr: cmd.ErrOrStderr(),
+	})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = bridge.Close() }()
+	readyCtx, cancelReady := context.WithTimeout(context.Background(), 10*time.Second)
+	err = bridge.WaitReady(readyCtx)
+	cancelReady()
+	if err != nil {
+		return fmt.Errorf("rongcloud bridge did not become ready: %w", err)
+	}
+
+	appCtx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	serverURL := normalizeServer(creds.ServerURL)
+	api := deviceapi.New(serverURL)
+	logf := func(format string, args ...interface{}) {
+		fmt.Fprintf(cmd.ErrOrStderr(), format+"\n", args...)
+	}
+	if err := devruntime.ConnectTransport(appCtx, devruntime.ConnectTransportOptions{
+		Connector: bridge, API: api, Creds: *creds,
+		Logf: func(format string, args ...interface{}) { logf("supervisor: "+format, args...) },
+	}); err != nil {
+		return err
+	}
+	selfUserID := bridge.SelfUserID()
+	if selfUserID == "" {
+		return errors.New("rongcloud connect returned empty self user id")
+	}
+
+	processedPath := stores.DefaultProcessedUIDsPath(creds.NodeID)
+	answeredPath := stores.DefaultAnsweredTurnsPath(creds.NodeID)
+	userModels := stores.NewFileUserModelStore(stores.DefaultUserModelsPath(selfUserID))
+	agentSessions := stores.NewFileAgentSessionStore(stores.DefaultAgentSessionsPath(selfUserID))
+	deviceModel := stores.NewFileAgentDefaultModelStore(stores.DefaultAgentDefaultModelPath(selfUserID))
+	answeredTurns := stores.NewAnsweredTurnStore(stores.AnsweredTurnStoreOpts{Path: answeredPath})
+
+	transport := &bridgeLoopTransport{
+		bridge: bridge, selfUserID: selfUserID, inbound: make(chan devruntime.InboundIMMessage, 128),
+	}
+	go transport.pump()
+	dispatcher := devruntime.NewDispatcher(devruntime.DispatcherDeps{
+		Send: func(ctx context.Context, toUserID, objectName, content string) error {
+			return bridge.SendPrivate(ctx, toUserID, objectName, content)
+		},
+		SendStream: func(ctx context.Context, conversationType int, conversationID, objectName, content string) error {
+			return bridge.SendMessageTo(ctx, conversationType, conversationID, objectName, content)
+		},
+		SelfUserID: selfUserID, NodeID: selfUserID,
+		AgentName: execAgentName, AgentIdentity: identity,
+		ExecPath: execPath, Cwd: cwd, RunModel: model,
+		MachineOps: machineOps, OpsBoundAgents: opsBoundAgents,
+		UserModels: userModels, AgentSessions: agentSessions,
+		AgentDefaultModel: deviceModel, AnsweredTurns: answeredTurns,
+		ProbeRuntime: func(string) (string, string) {
+			if info, err := os.Stat(execPath); err == nil && !info.IsDir() {
+				return "ready", "runtime binary present"
+			}
+			return "not_found", "runtime binary not found"
+		},
+		Logf: logf,
+	})
+	loop := devruntime.NewLoop(devruntime.LoopOptions{
+		Transport: transport, Dispatcher: dispatcher, ProcessedUIDsPath: processedPath, Logf: logf,
+	})
+
+	heartbeatDone := make(chan struct{})
+	go func() {
+		defer close(heartbeatDone)
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-appCtx.Done():
+				return
+			case <-ticker.C:
+				_ = api.Heartbeat(appCtx, creds.NodeID, creds.CredentialID, creds.DeviceSecret)
+			}
+		}
+	}()
+
+	fmt.Fprintln(cmd.OutOrStdout(), "agentsbb run: connected and dispatching")
+	runErr := loop.Run(appCtx)
+	loop.Idle()
+	loop.Flush()
+	answeredTurns.Flush()
+	<-heartbeatDone
+	return runErr
+}

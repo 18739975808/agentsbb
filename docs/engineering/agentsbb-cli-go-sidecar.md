@@ -56,7 +56,9 @@
     后重置退避；退出/停止时清理定时器、停止子进程并释放状态文件。
   - 单例保护：supervisor.pid/state 检查 + 127.0.0.1:41307 TCP 租约锁（AGENTSBB_ALLOW_DUPLICATE_SUPERVISOR
     可显式放行），锁文件写 supervisor.lock 供 stop/status 发现孤儿进程。
-  - run --agent 单 Agent 运行循环仍待下一阶段迁移（当前返回明确错误）。
+  - run --agent 已接入运行循环：解析 Agent CLI、启动融云 sidecar、连接与 token
+    刷新、入站消息循环、流式回合派发、30s 心跳、状态文件与退出 flush；
+    ops 使用 opencode 执行器与独立 ops workdir（机器级/按 agent 后缀）。
 - 运行层基础协议与状态存储（Go 侧已实现并单测覆盖）：
   - protocol：command/command_result/stream_frame 编解码，保持与 Go 服务端字节字段兼容。
   - chatstream：chat_stream 全量快照帧、activity 详情 160 字瘦身、9KB 以上 wire
@@ -97,7 +99,13 @@
       无后续正文判 agent_incomplete；openclaw/qwenpaw JSON 信封正文与思考/工具汇总、
       openclaw 未完整收尾判定、codearts 输出清理；turn-error 稳定短码分类（额度/余额/
       鉴权/限流/无可用渠道/内容安全/超时等）、中文诊断文案、失败工具上下文与
-      自动续跑提示词，运行时 error 帧按分类码上报。暂未迁移 ACP 与 opencode serve。
+      自动续跑提示词，运行时 error 帧按分类码上报。
+  - runtime dispatcher：私聊 RC:TxtMsg 流式回合、每用户 /use-model、新开会话、
+    会话续接与失效重试、chat_stream 帧与 wire 分块、chat_stop 三级定位取消与
+    chat_stop_result、your_turn 群聊/讨论组/聊天室回合、command_result 回执、
+    answered-turns 重放、失败工具自动续跑一次、模型目录/默认模型/运行时恢复
+    指令响应。暂未迁移 ACP、opencode serve、私聊权限闸门、卡片/交互、
+    角色推荐、标题总结、设备状态/讨论取消指令与产物上传。
 - 旧 Go CLI 合并待处理同名命令语义：agent（旧=工作区智能体管理 / 新=按账号启停）、
   login（旧=登录工作区 / 新=刷新设备 IM token）、daemon（旧=工作区任务守护进程 /
   新=设备 supervisor）、update（旧=multica 更新 / 新=agentsbb 自更新）。确定映射

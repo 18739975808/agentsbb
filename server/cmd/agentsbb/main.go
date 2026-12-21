@@ -584,10 +584,12 @@ func main() {
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			agentName, _ := cmd.Flags().GetString("agent")
-			if strings.TrimSpace(agentName) != "" {
-				return fmt.Errorf("run --agent runtime is not migrated yet in this Go build; use the existing CLI for now")
-			}
 			model, _ := cmd.Flags().GetString("model")
+			if strings.TrimSpace(agentName) != "" {
+				opsSuffix, _ := cmd.Flags().GetString("ops-suffix")
+				opsAgents, _ := cmd.Flags().GetString("ops-agents")
+				return runAgentRuntimeCommand(cmd, strings.TrimSpace(agentName), model, opsSuffix, opsAgents)
+			}
 			return runSupervisorCommand(cmd, model)
 		},
 	}

@@ -94,10 +94,11 @@ type Bridge struct {
 	closeErr error
 	done     chan struct{}
 
-	messages  chan Message
-	events    chan Event
-	ready     chan struct{}
-	readyOnce sync.Once
+	messages   chan Message
+	events     chan Event
+	ready      chan struct{}
+	readyOnce  sync.Once
+	selfUserID string
 }
 
 // Start launches the sidecar and returns a handle ready to issue RPCs.
@@ -334,7 +335,20 @@ func (b *Bridge) Connect(ctx context.Context, appKey, token string) (string, err
 		SelfUserID string `json:"selfUserId"`
 	}
 	err := b.Call(ctx, "connect", map[string]interface{}{"appKey": appKey, "token": token}, &out)
+	if err == nil {
+		b.mu.Lock()
+		b.selfUserID = out.SelfUserID
+		b.mu.Unlock()
+	}
 	return out.SelfUserID, err
+}
+
+// SelfUserID returns the RongCloud user id reported by the last successful
+// connect.
+func (b *Bridge) SelfUserID() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.selfUserID
 }
 
 // SendPrivate sends a message to a private conversation (conversationType 1).

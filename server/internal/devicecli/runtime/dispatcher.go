@@ -1,0 +1,838 @@
+package runtime
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/multica-ai/multica/server/internal/devicecli/activity"
+	"github.com/multica-ai/multica/server/internal/devicecli/agentrun"
+	"github.com/multica-ai/multica/server/internal/devicecli/chatstream"
+	"github.com/multica-ai/multica/server/internal/devicecli/opsscope"
+	"github.com/multica-ai/multica/server/internal/devicecli/protocol"
+	"github.com/multica-ai/multica/server/internal/devicecli/stores"
+)
+
+type TurnExecutor interface {
+	Run(ctx context.Context, opts agentrun.TurnOptions) (string, error)
+}
+
+type AgentTurnExecutor struct{}
+
+func (AgentTurnExecutor) Run(ctx context.Context, opts agentrun.TurnOptions) (string, error) {
+	return agentrun.RunAgentTurn(ctx, opts)
+}
+
+type DispatcherDeps struct {
+	Send       func(ctx context.Context, toUserID, objectName, content string) error
+	SendStream func(ctx context.Context, conversationType int, conversationID, objectName, content string) error
+
+	SelfUserID        string
+	NodeID            string
+	AgentName         string
+	AgentIdentity     string
+	ExecPath          string
+	Cwd               string
+	RunModel          string
+	MachineOps        bool
+	OpsBoundAgents    []string
+	UserModels        stores.UserModelStore
+	AgentSessions     stores.AgentSessionStore
+	AgentDefaultModel stores.AgentDefaultModelStore
+	AnsweredTurns     *stores.AnsweredTurnStore
+	Runner            TurnExecutor
+	ProbeRuntime      func(action string) (code string, message string)
+	LoadModelCatalog  func(ctx context.Context, force bool) (defaultModel interface{}, providers []interface{}, err error)
+	Now               func() time.Time
+	Logf              func(format string, args ...interface{})
+}
+
+type activeStream struct {
+	streamID         string
+	requestMessageID string
+	requesterID      string
+	conversationType int
+	conversationID   string
+	cancel           context.CancelFunc
+	quietAbort       bool
+}
+
+type Dispatcher struct {
+	deps          DispatcherDeps
+	mu            sync.Mutex
+	activeStreams map[string]*activeStream
+}
+
+func NewDispatcher(deps DispatcherDeps) *Dispatcher {
+	if deps.Now == nil {
+		deps.Now = time.Now
+	}
+	if deps.NodeID == "" {
+		deps.NodeID = deps.SelfUserID
+	}
+	if deps.Runner == nil {
+		deps.Runner = AgentTurnExecutor{}
+	}
+	return &Dispatcher{deps: deps, activeStreams: map[string]*activeStream{}}
+}
+
+func (d *Dispatcher) logf(format string, args ...interface{}) {
+	if d.deps.Logf != nil {
+		d.deps.Logf(format, args...)
+	}
+}
+
+func (d *Dispatcher) isOwnMessage(msg InboundIMMessage) bool {
+	return d.deps.SelfUserID != "" && msg.FromUserID == d.deps.SelfUserID
+}
+
+func (d *Dispatcher) nodeID() string {
+	if d.deps.NodeID != "" {
+		return d.deps.NodeID
+	}
+	return d.deps.SelfUserID
+}
+
+func (d *Dispatcher) send(ctx context.Context, to, objectName, content string) error {
+	if d.deps.Send == nil {
+		return errors.New("runtime: Send is not configured")
+	}
+	return d.deps.Send(ctx, to, objectName, content)
+}
+
+func marshalTextEnvelope(content, opsAgent string) string {
+	payload := map[string]string{"content": content}
+	if opsAgent != "" {
+		payload["opsAgent"] = opsAgent
+	}
+	data, _ := json.Marshal(payload)
+	return string(data)
+}
+
+func (d *Dispatcher) Handle(ctx context.Context, msg InboundIMMessage) error {
+	if d.isOwnMessage(msg) {
+		d.logf("im in: dropping own message type=%s (loop guard)", msg.ObjectName)
+		return nil
+	}
+	switch msg.ObjectName {
+	case "RC:TxtMsg":
+		return d.handleText(ctx, msg)
+	case "chat_stop":
+		return d.handleChatStop(ctx, msg)
+	case "command":
+		return d.handleCommand(ctx, msg)
+	default:
+		return nil
+	}
+}
+
+func (d *Dispatcher) handleText(ctx context.Context, msg InboundIMMessage) error {
+	if msg.ConversationType != 1 {
+		kind := fmt.Sprintf("unknown(%d)", msg.ConversationType)
+		if msg.ConversationType == 3 {
+			kind = "group"
+		} else if msg.ConversationType == 4 {
+			kind = "chatroom"
+		}
+		var parsed struct {
+			Content string `json:"content"`
+		}
+		if json.Unmarshal([]byte(msg.Content), &parsed) == nil && parsed.Content != "" && IsNewSessionCommand(parsed.Content) {
+			cleared := 0
+			if d.deps.AgentSessions != nil {
+				cleared = stores.ClearSessionsForConversation(d.deps.AgentSessions, msg.TargetID)
+			}
+			d.logf("im in: %s new-session command room=%s cleared=%d", kind, msg.TargetID, cleared)
+			return nil
+		}
+		d.logf("im in: observing %s broadcast (only private messages are prompts)", kind)
+		return nil
+	}
+	var parsed struct {
+		Content  string `json:"content"`
+		OpsAgent string `json:"opsAgent"`
+	}
+	if json.Unmarshal([]byte(msg.Content), &parsed) != nil || parsed.Content == "" {
+		return nil
+	}
+	text := parsed.Content
+	entryAgent := parsed.OpsAgent
+	privateSessionKey := PrivateSessionKey(msg.FromUserID, entryAgent)
+
+	if command := ParseUseModelCommand(text); command != nil {
+		return d.handleUseModel(ctx, msg.FromUserID, command)
+	}
+	if IsNewSessionCommand(text) {
+		if d.deps.AgentSessions != nil {
+			d.deps.AgentSessions.Clear(privateSessionKey)
+		}
+		agent := d.deps.AgentName
+		if agent == "" {
+			agent = d.nodeID()
+		}
+		if agent == "" {
+			agent = "agent"
+		}
+		return d.send(ctx, msg.FromUserID, "RC:TxtMsg", marshalTextEnvelope(NewSessionAck(VenuePrivate, agent), ""))
+	}
+	scopedPrompt := text
+	if d.deps.MachineOps {
+		resolution := opsscope.Resolve(text, d.deps.OpsBoundAgents, entryAgent)
+		_ = opsscope.WriteScope(resolution.Target, "")
+		scopedPrompt = opsscope.WithHeader(text, opsscope.Header(resolution, d.deps.OpsBoundAgents))
+	}
+	requestMessageID := msg.MessageUID
+	if requestMessageID == "" {
+		requestMessageID = fmt.Sprintf("req-%d", d.deps.Now().UnixMilli())
+	}
+	explicitModel := d.resolveUserModel(msg.FromUserID, "")
+	return d.runStreamedTurn(ctx, streamTurnRequest{
+		conversationType: 1,
+		conversationID:   msg.FromUserID,
+		requestMessageID: requestMessageID,
+		requesterID:      msg.FromUserID,
+		prompt:           scopedPrompt,
+		model:            d.effectiveModel(explicitModel),
+		sessionKey:       privateSessionKey,
+		opsAgent:         entryAgent,
+		fallback: func(out string) error {
+			return d.send(ctx, msg.FromUserID, "RC:TxtMsg", marshalTextEnvelope(out, entryAgent))
+		},
+	})
+}
+
+func (d *Dispatcher) resolveUserModel(userID, fallback string) string {
+	if d.deps.UserModels != nil {
+		if route, ok := d.deps.UserModels.Get(userID); ok && route != "" {
+			return route
+		}
+	}
+	return fallback
+}
+
+func (d *Dispatcher) effectiveModel(explicit string) string {
+	deviceDefault := ""
+	if d.deps.AgentDefaultModel != nil {
+		if route, ok := d.deps.AgentDefaultModel.Get(); ok {
+			deviceDefault = route
+		}
+	}
+	return stores.ResolveTurnModel(explicit, deviceDefault, d.deps.RunModel)
+}
+
+func (d *Dispatcher) handleUseModel(ctx context.Context, fromUserID string, command *UseModelCommand) error {
+	store := d.deps.UserModels
+	if store == nil {
+		return d.send(ctx, fromUserID, "RC:TxtMsg", marshalTextEnvelope("本节点不支持按用户切换模型，请在设备管理里调整默认模型。", ""))
+	}
+	switch command.Kind {
+	case UseModelSet:
+		store.Set(fromUserID, command.Route)
+	case UseModelClear:
+		store.Set(fromUserID, "")
+	}
+	current := ""
+	if value, ok := store.Get(fromUserID); ok {
+		current = value
+	}
+	return d.send(ctx, fromUserID, "RC:TxtMsg", marshalTextEnvelope(FormatUseModelAck(command, current), ""))
+}
+
+func (d *Dispatcher) HandleRuntimeRecovery(ctx context.Context, msg InboundIMMessage, req *RuntimeRecoveryRequest) error {
+	code := "not_found"
+	message := "runtime binary not found"
+	if d.deps.ProbeRuntime != nil {
+		code, message = d.deps.ProbeRuntime(req.Action)
+	} else if d.deps.ExecPath != "" {
+		found := false
+		if strings.ContainsAny(d.deps.ExecPath, "/\\") {
+			if info, err := os.Stat(d.deps.ExecPath); err == nil && !info.IsDir() {
+				found = true
+			}
+		} else if _, err := exec.LookPath(d.deps.ExecPath); err == nil {
+			found = true
+		}
+		if found {
+			code = "ready"
+			message = "runtime binary present"
+		}
+	}
+	response := struct {
+		MsgType         string `json:"msg_type"`
+		ProtocolVersion int    `json:"protocolVersion"`
+		RequestID       string `json:"requestId"`
+		Timestamp       int64  `json:"timestamp"`
+		Code            string `json:"code"`
+		Message         string `json:"message"`
+		Data            struct {
+			Runtime string `json:"runtime"`
+			Worker  string `json:"worker"`
+			Agent   string `json:"agent"`
+		} `json:"data"`
+	}{
+		MsgType: RuntimeRecoveryResponseType, ProtocolVersion: 1, RequestID: req.RequestID,
+		Timestamp: d.deps.Now().UnixMilli(), Code: code, Message: message,
+	}
+	response.Data.Runtime = code
+	response.Data.Worker = "online"
+	response.Data.Agent = d.deps.AgentName
+	data, _ := json.Marshal(response)
+	return d.send(ctx, msg.FromUserID, "command", string(data))
+}
+
+func (d *Dispatcher) handleModelCatalog(ctx context.Context, msg InboundIMMessage, req *ModelCatalogRequest) error {
+	var defaultModel interface{}
+	providers := []interface{}{}
+	if d.deps.LoadModelCatalog != nil {
+		if model, list, err := d.deps.LoadModelCatalog(ctx, req.Refresh); err == nil {
+			defaultModel = model
+			if list != nil {
+				providers = list
+			}
+		} else {
+			d.logf("model catalog load failed: %v", err)
+		}
+	}
+	payload := map[string]interface{}{
+		"msg_type": "discussion_model_catalog_response", "protocolVersion": 2,
+		"requestId": req.RequestID, "defaultModel": defaultModel, "providers": providers,
+		"timestamp": d.deps.Now().UnixMilli(),
+	}
+	data, _ := json.Marshal(payload)
+	return d.send(ctx, msg.FromUserID, "command", string(data))
+}
+
+func (d *Dispatcher) handleAgentDefaultModel(ctx context.Context, msg InboundIMMessage, req *AgentDefaultModelRequest) error {
+	var errText string
+	var model *string
+	if d.deps.AgentDefaultModel == nil {
+		errText = "本节点不支持设置默认模型"
+	} else {
+		if req.Model == nil {
+			d.deps.AgentDefaultModel.Set("")
+		} else {
+			d.deps.AgentDefaultModel.Set(*req.Model)
+		}
+		if current, ok := d.deps.AgentDefaultModel.Get(); ok {
+			value := current
+			model = &value
+		}
+	}
+	payload := map[string]interface{}{
+		"msg_type": "discussion_agent_default_model_response", "protocolVersion": 2,
+		"requestId": req.RequestID, "ok": errText == "", "model": model,
+		"timestamp": d.deps.Now().UnixMilli(),
+	}
+	if errText != "" {
+		payload["error"] = errText
+	}
+	data, _ := json.Marshal(payload)
+	return d.send(ctx, msg.FromUserID, "command", string(data))
+}
+
+func (d *Dispatcher) handleCommand(ctx context.Context, msg InboundIMMessage) error {
+	if req := ParseModelCatalogRequest(msg.Content); req != nil {
+		return d.handleModelCatalog(ctx, msg, req)
+	}
+	if req := ParseAgentDefaultModelRequest(msg.Content); req != nil {
+		return d.handleAgentDefaultModel(ctx, msg, req)
+	}
+	if req := ParseRuntimeRecoveryRequest(msg.Content); req != nil {
+		return d.HandleRuntimeRecovery(ctx, msg, req)
+	}
+	cmd := protocol.DecodeCommandContent(msg.Content)
+	if cmd == nil || cmd.Service != "discussion" {
+		return nil
+	}
+	if cmd.Action == "reset_session" {
+		convID := firstNonEmptyParam(cmd.Params, "conversation_id", "chatroom_id", "chatroomId", "group_id", "groupId")
+		if convID == "" {
+			return nil
+		}
+		cleared := 0
+		if d.deps.AgentSessions != nil {
+			cleared = stores.ClearSessionsForConversation(d.deps.AgentSessions, convID)
+		}
+		d.logf("im in: reset_session conversation=%s cleared=%d", convID, cleared)
+		return nil
+	}
+	if cmd.Action != "your_turn" {
+		return nil
+	}
+	params := cmd.Params
+	if params == nil {
+		params = map[string]interface{}{}
+	}
+	replyTo := stringParam(params, "chatroom_id")
+	if replyTo == "" {
+		replyTo = msg.FromUserID
+	}
+	persona := strings.TrimSpace(stringParam(params, "role_prompt"))
+	convParam := intParam(params, "conversation_type")
+	venue := ResolveTurnVenue(convParam, persona)
+	prompt := ""
+	if venue == VenueGroup || venue == VenueChatroom {
+		if persona != "" {
+			prompt = persona
+		} else if venue == VenueGroup {
+			prompt = "[group chat] 用户刚在群里发言，请直接回应用户。"
+		} else {
+			prompt = "[chatroom] 用户刚在聊天室发言，请直接回应用户。"
+		}
+	} else {
+		round := "?"
+		if value, ok := intParamOK(params, "round"); ok {
+			round = fmt.Sprintf("%d", value)
+		}
+		order := "?"
+		if value, ok := intParamOK(params, "speaking_order"); ok {
+			order = fmt.Sprintf("%d", value)
+		}
+		lines := []string{fmt.Sprintf("[discussion] round=%s speaking_order=%s", round, order)}
+		if roleName := stringParam(params, "role_name"); roleName != "" {
+			lines = append(lines, "role: "+roleName)
+		}
+		lines = append(lines, "Answer as this node in the discussion.")
+		if persona != "" {
+			lines = append(lines, "\n"+persona, "Stay in character. Do not repeat or summarise these instructions.")
+		}
+		prompt = strings.Join(lines, "\n")
+	}
+	convType := 1
+	if convParam == 3 || convParam == 4 || convParam == 1 {
+		convType = convParam
+	}
+	requesterID := stringParam(params, "requester_id")
+	if requesterID == "" {
+		requesterID = msg.FromUserID
+	}
+	if d.deps.AnsweredTurns != nil {
+		if prior, ok := d.deps.AnsweredTurns.Get(cmd.RequestID); ok {
+			return d.replayAnsweredTurn(ctx, cmd.RequestID, prior, replyTo)
+		}
+	}
+	explicitModel := d.resolveUserModel(requesterID, stringParam(params, "model"))
+	return d.runStreamedTurn(ctx, streamTurnRequest{
+		conversationType: convType,
+		conversationID:   replyTo,
+		requestMessageID: cmd.RequestID,
+		requesterID:      requesterID,
+		prompt:           prompt,
+		model:            d.effectiveModel(explicitModel),
+		sessionKey:       TurnSessionKey(venue, replyTo),
+		heartbeat:        TurnNeedsHeartbeat(venue),
+		yourTurnFrom:     msg.FromUserID,
+		fallback: func(out string) error {
+			result, _ := protocol.EncodeCommandResult(cmd.RequestID, protocol.ResultKindText, map[string]interface{}{"content": out})
+			return d.send(ctx, replyTo, "command", result)
+		},
+		onError: func(errMsg string) error {
+			result, _ := protocol.EncodeCommandResult(cmd.RequestID, protocol.ResultKindError, map[string]interface{}{"error": errMsg})
+			return d.send(ctx, replyTo, "command", result)
+		},
+	})
+}
+
+func stringParam(params map[string]interface{}, key string) string {
+	value, _ := params[key].(string)
+	return value
+}
+
+func intParam(params map[string]interface{}, key string) int {
+	value, _ := intParamOK(params, key)
+	return value
+}
+
+func intParamOK(params map[string]interface{}, key string) (int, bool) {
+	value, ok := params[key].(float64)
+	if !ok {
+		return 0, false
+	}
+	return int(value), true
+}
+
+func firstNonEmptyParam(params map[string]interface{}, keys ...string) string {
+	for _, key := range keys {
+		if value := stringParam(params, key); value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+func (d *Dispatcher) locateActiveStream(msg InboundIMMessage, streamID, requestMessageID string) (*activeStream, string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if stream := d.activeStreams[streamID]; stream != nil {
+		return stream, "stream"
+	}
+	if requestMessageID != "" {
+		for _, stream := range d.activeStreams {
+			if stream.requestMessageID == requestMessageID {
+				return stream, "request"
+			}
+		}
+	}
+	var matches []*activeStream
+	for _, stream := range d.activeStreams {
+		if stream.conversationType == msg.ConversationType && stream.conversationID == msg.FromUserID {
+			matches = append(matches, stream)
+		}
+	}
+	if len(matches) == 1 {
+		return matches[0], "conversation"
+	}
+	return nil, ""
+}
+
+func (d *Dispatcher) handleChatStop(ctx context.Context, msg InboundIMMessage) error {
+	stop := chatstream.ParseChatStopRequest(msg.Content)
+	if stop == nil {
+		return nil
+	}
+	found, matchedBy := d.locateActiveStream(msg, stop.StreamID, stop.RequestMessageID)
+	status := "rejected"
+	code := "no_active_task"
+	if found != nil {
+		status = "accepted"
+		code = "stop_requested"
+		d.mu.Lock()
+		delete(d.activeStreams, found.streamID)
+		d.mu.Unlock()
+		found.cancel()
+		d.logf("chat_stop: accepted stream=%s match=%s req=%s", found.streamID, matchedBy, found.requestMessageID)
+	} else {
+		d.logf("chat_stop: rejected no_active_task stream=%s", stop.StreamID)
+	}
+	result := struct {
+		MsgType         string `json:"msg_type"`
+		ProtocolVersion int    `json:"protocol_version"`
+		RequestID       string `json:"request_id"`
+		StreamID        string `json:"stream_id"`
+		NodeID          string `json:"node_id"`
+		Status          string `json:"status"`
+		Code            string `json:"code"`
+	}{
+		MsgType: "chat_stop_result", ProtocolVersion: 1, RequestID: stop.RequestID,
+		StreamID: stop.StreamID, NodeID: d.nodeID(), Status: status, Code: code,
+	}
+	data, _ := json.Marshal(result)
+	_ = d.send(ctx, msg.FromUserID, "chat_stop_result", string(data))
+	return nil
+}
+
+func (d *Dispatcher) replayAnsweredTurn(ctx context.Context, requestID string, prior stores.AnsweredTurn, replyTo string) error {
+	if d.deps.SendStream != nil {
+		frame, _ := chatstream.BuildFrame(chatstream.FrameInput{
+			StreamID: prior.StreamID, RequestMessageID: requestID, RequesterID: prior.RequesterID,
+			NodeID: d.nodeID(), ConversationType: prior.ConversationType, ConversationID: prior.ConversationID,
+			Seq: prior.Seq, Status: chatstream.StatusCompleted, Text: prior.Text,
+		})
+		for _, wire := range chatstream.EncodeWireFrames(frame) {
+			if err := d.deps.SendStream(ctx, prior.ConversationType, prior.ConversationID, wire.ObjectName, wire.Content); err != nil {
+				d.logf("answered turn replay frame failed: %v", err)
+			}
+		}
+	}
+	result, _ := protocol.EncodeCommandResult(requestID, protocol.ResultKindText, map[string]interface{}{"content": prior.Text})
+	if err := d.send(ctx, replyTo, "command", result); err != nil {
+		d.logf("answered turn replay result failed: %v", err)
+	}
+	d.logf("im in: replaying answered turn req=%s text=%d — agent not re-run", requestID, len(prior.Text))
+	return nil
+}
+
+type streamTurnRequest struct {
+	conversationType int
+	conversationID   string
+	requestMessageID string
+	requesterID      string
+	prompt           string
+	model            string
+	sessionKey       string
+	opsAgent         string
+	heartbeat        bool
+	yourTurnFrom     string
+	fallback         func(out string) error
+	onError          func(errMsg string) error
+}
+
+type turnEmitter struct {
+	d        *Dispatcher
+	ctx      context.Context
+	req      streamTurnRequest
+	streamID string
+	terminal bool
+}
+
+func (e *turnEmitter) emit(seq int, status chatstream.Status, text, reasoning, errorCode string, activitySteps []activity.Step, timeline []chatstream.TimelineEntry) {
+	if e.d.deps.SendStream == nil {
+		return
+	}
+	frame, err := chatstream.BuildFrame(chatstream.FrameInput{
+		StreamID: e.streamID, RequestMessageID: e.req.requestMessageID,
+		RequesterID: e.req.requesterID, NodeID: e.d.nodeID(),
+		ConversationType: e.req.conversationType, ConversationID: e.req.conversationID,
+		Seq: seq, Status: status, Text: text, Reasoning: reasoning,
+		OpsAgent: e.req.opsAgent, Activity: activitySteps, Timeline: timeline, ErrorCode: errorCode,
+	})
+	if err != nil {
+		return
+	}
+	isTerminal := status == chatstream.StatusCompleted || status == chatstream.StatusFailed || status == chatstream.StatusCancelled
+	if isTerminal {
+		e.terminal = true
+	}
+	retries := []time.Duration{0, 200 * time.Millisecond}
+	if isTerminal {
+		retries = []time.Duration{0, 400 * time.Millisecond, 900 * time.Millisecond, 1800 * time.Millisecond, 3 * time.Second, 5 * time.Second}
+	}
+	for _, wire := range chatstream.EncodeWireFrames(frame) {
+		for attempt, delay := range retries {
+			if delay > 0 {
+				select {
+				case <-e.ctx.Done():
+					return
+				case <-time.After(delay):
+				}
+			}
+			if err := e.d.deps.SendStream(e.ctx, e.req.conversationType, e.req.conversationID, wire.ObjectName, wire.Content); err == nil {
+				break
+			} else if attempt == len(retries)-1 {
+				e.d.logf("stream frame send failed: %v", err)
+			}
+		}
+	}
+}
+
+func randomStreamSuffix() string {
+	buf := make([]byte, 3)
+	if _, err := rand.Read(buf); err != nil {
+		return fmt.Sprintf("%06x", time.Now().UnixNano()&0xffffff)
+	}
+	return hex.EncodeToString(buf)
+}
+
+func (d *Dispatcher) withSessionResume(ctx context.Context, sessionKey string, run func(resumeID string) (string, error)) (string, error) {
+	resumeID := ""
+	if sessionKey != "" && d.deps.AgentSessions != nil {
+		if value, ok := d.deps.AgentSessions.Get(sessionKey); ok {
+			resumeID = value
+		}
+	}
+	out, err := run(resumeID)
+	if err != nil && resumeID != "" && stores.IsStaleSessionError(err) {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		d.logf("resume failed for %s (%s); retrying with a fresh session", sessionKey, resumeID)
+		if d.deps.AgentSessions != nil {
+			d.deps.AgentSessions.Clear(sessionKey)
+		}
+		return run("")
+	}
+	return out, err
+}
+
+func (d *Dispatcher) runStreamedTurn(ctx context.Context, req streamTurnRequest) error {
+	streamID := "stream-" + req.requestMessageID + "-" + randomStreamSuffix()
+	turnCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stream := &activeStream{
+		streamID: streamID, requestMessageID: req.requestMessageID, requesterID: req.requesterID,
+		conversationType: req.conversationType, conversationID: req.conversationID, cancel: cancel,
+	}
+	d.mu.Lock()
+	d.activeStreams[streamID] = stream
+	d.mu.Unlock()
+	defer func() {
+		d.mu.Lock()
+		if d.activeStreams[streamID] == stream {
+			delete(d.activeStreams, streamID)
+		}
+		d.mu.Unlock()
+	}()
+
+	if d.deps.SendStream == nil {
+		out, err := d.withSessionResume(turnCtx, req.sessionKey, func(resumeID string) (string, error) {
+			return d.deps.Runner.Run(turnCtx, agentrun.TurnOptions{
+				ExecPath: d.deps.ExecPath, AgentName: d.deps.AgentName, AgentIdentity: d.deps.AgentIdentity,
+				Prompt: req.prompt, Model: req.model, SessionKey: req.sessionKey, ResumeSessionID: resumeID,
+				Cwd: d.deps.Cwd,
+			})
+		})
+		if err != nil {
+			if turnCtx.Err() != nil {
+				return nil
+			}
+			if req.onError != nil {
+				_ = req.onError(err.Error())
+			}
+			return nil
+		}
+		if req.fallback != nil {
+			if err := req.fallback(out); err != nil {
+				d.logf("fallback send failed: %v", err)
+			}
+		}
+		return nil
+	}
+
+	emitter := &turnEmitter{d: d, ctx: ctx, req: req, streamID: streamID}
+	seq := 0
+	emitter.emit(seq, chatstream.StatusProcessing, "", "", "", nil, nil)
+	seq++
+	var snapshot, reasoningSnapshot string
+	var activitySnapshot []activity.Step
+	var timeline []chatstream.TimelineEntry
+	lastSent := d.deps.Now()
+	appendStepIDs := func(steps []activity.Step) {
+		seen := map[string]bool{}
+		for _, entry := range timeline {
+			if entry[0] == "s" {
+				seen[entry[1]] = true
+			}
+		}
+		for _, step := range steps {
+			if step.ID != "" && !seen[step.ID] {
+				seen[step.ID] = true
+				timeline = append(timeline, chatstream.TimelineEntry{"s", step.ID})
+			}
+		}
+	}
+	sendDelta := func(delta, reasoningDelta string, steps []activity.Step) {
+		if turnCtx.Err() != nil {
+			return
+		}
+		if delta != "" {
+			snapshot += delta
+		}
+		if reasoningDelta != "" {
+			reasoningSnapshot += reasoningDelta
+			if len(timeline) > 0 && timeline[len(timeline)-1][0] == "r" {
+				timeline[len(timeline)-1][1] += reasoningDelta
+			} else {
+				timeline = append(timeline, chatstream.TimelineEntry{"r", reasoningDelta})
+			}
+		}
+		if steps != nil {
+			appendStepIDs(steps)
+			activitySnapshot = append([]activity.Step(nil), steps...)
+		}
+		textOnly := delta != "" && reasoningDelta == "" && steps == nil
+		interval := 900 * time.Millisecond
+		if textOnly {
+			interval = 200 * time.Millisecond
+		}
+		now := d.deps.Now()
+		if now.Sub(lastSent) < interval {
+			return
+		}
+		lastSent = now
+		emitter.emit(seq, chatstream.StatusStreaming, snapshot, reasoningSnapshot, "", activitySnapshot, timeline)
+		seq++
+	}
+
+	currentPrompt := req.prompt
+	continuationUsed := false
+	var out string
+	var err error
+	for {
+		out, err = d.withSessionResume(turnCtx, req.sessionKey, func(resumeID string) (string, error) {
+			return d.deps.Runner.Run(turnCtx, agentrun.TurnOptions{
+				ExecPath: d.deps.ExecPath, AgentName: d.deps.AgentName, AgentIdentity: d.deps.AgentIdentity,
+				Prompt: currentPrompt, Model: req.model, SessionKey: req.sessionKey, ResumeSessionID: resumeID,
+				Cwd:              d.deps.Cwd,
+				OnChunk:          func(delta string) { sendDelta(delta, "", nil) },
+				OnReasoningChunk: func(chunk string) { sendDelta("", chunk, nil) },
+				OnActivity:       func(steps []activity.Step) { sendDelta("", "", steps) },
+				OnSessionID: func(id string) {
+					if req.sessionKey != "" && d.deps.AgentSessions != nil {
+						d.deps.AgentSessions.Set(req.sessionKey, id)
+					}
+				},
+				Logf: d.logf,
+			})
+		})
+		if err == nil {
+			break
+		}
+		if turnCtx.Err() != nil {
+			if !emitter.terminal {
+				emitter.emit(seq, chatstream.StatusCancelled, snapshot, reasoningSnapshot, "", activitySnapshot, timeline)
+			}
+			return nil
+		}
+		var incomplete *agentrun.TurnIncompleteError
+		if !continuationUsed && errors.As(err, &incomplete) && incomplete.Code == agentrun.TurnAgentIncompleteCode && incomplete.FailedStep != nil {
+			continuationUsed = true
+			currentPrompt = agentrun.BuildAutoContinuationPrompt(req.prompt, incomplete)
+			d.logf("auto-continue: conv=%d/%s req=%s step=%s", req.conversationType, req.conversationID, req.requestMessageID, incomplete.FailedStep.Label)
+			continue
+		}
+		break
+	}
+	if err != nil {
+		if turnCtx.Err() != nil {
+			if !emitter.terminal {
+				emitter.emit(seq, chatstream.StatusCancelled, snapshot, reasoningSnapshot, "", activitySnapshot, timeline)
+			}
+			return nil
+		}
+		errMsg := err.Error()
+		code := agentrun.TurnAgentFailedCode
+		failedText := snapshot
+		var incomplete *agentrun.TurnIncompleteError
+		if errors.As(err, &incomplete) {
+			code = incomplete.Code
+			if incomplete.PartialText != "" {
+				failedText = incomplete.PartialText
+			}
+		} else {
+			code = agentrun.ClassifyTurnError(errMsg)
+		}
+		d.logf("stream turn failed: conv=%d/%s req=%s code=%s (%s) err=%s", req.conversationType, req.conversationID, req.requestMessageID, code, agentrun.DescribeTurnError(code), errMsg)
+		emitter.emit(seq, chatstream.StatusFailed, failedText, reasoningSnapshot, code, activitySnapshot, timeline)
+		if req.onError != nil {
+			_ = req.onError(errMsg)
+		}
+		return nil
+	}
+	if turnCtx.Err() != nil {
+		if !emitter.terminal {
+			emitter.emit(seq, chatstream.StatusCancelled, snapshot, reasoningSnapshot, "", activitySnapshot, timeline)
+		}
+		return nil
+	}
+	visibleText := out
+	if visibleText == "" {
+		visibleText = snapshot
+	}
+	terminalSeq := seq
+	emitter.emit(terminalSeq, chatstream.StatusCompleted, visibleText, reasoningSnapshot, "", activitySnapshot, timeline)
+	seq++
+	if req.fallback != nil {
+		if err := req.fallback(visibleText); err != nil {
+			d.logf("fallback send failed: %v", err)
+			if req.onError != nil {
+				_ = req.onError(err.Error())
+			}
+			return nil
+		}
+	}
+	if d.deps.AnsweredTurns != nil && req.requestMessageID != "" {
+		d.deps.AnsweredTurns.Remember(req.requestMessageID, stores.AnsweredTurn{
+			At: d.deps.Now().UnixMilli(), StreamID: streamID, Seq: terminalSeq, Text: visibleText,
+			RequesterID: req.requesterID, ConversationType: req.conversationType, ConversationID: req.conversationID,
+		})
+	}
+	return nil
+}
