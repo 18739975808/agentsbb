@@ -154,7 +154,7 @@
     OPENCODE_CONFIG 注入子进程环境）；your_turn 非私聊轮次向 Agent 传 Terse。
     Codex 输出风格标记块与旧标记归一、config.toml 慢启动插件（slack /
     google-calendar）enabled 禁用；qwen settings.json 自动记忆提取器默认关闭
-    兜底（用户显式配置不动）。其余未迁移：sidecar 内置打包与发布流水线。
+    兜底（用户显式配置不动）。
   - opencode serve 回合：1.x 走 POST /session → GET /event SSE → POST /message，
     处理 part.delta 暂存/刷新（80 条或 2s 兜底）、part.updated、工具步骤、
     session.idle/error，收尾 120ms 最小/800ms 空闲窗口与权威正文/用量提取；
@@ -165,6 +165,17 @@
     serve env 派生配置、启动解析监听 URL 与 1200ms 密码宽限 + /api/event 401
     探测 v2、25s 启动超时、优雅停止杀进程树；启动失败按 IsServeStartupFailure
     回退 headless/run，prompt 发出后的失败不重跑。
+  - sidecar 内置打包与发布灰度：`cmd/agentsbb/bridge_embed.go` 在
+    `agentsbb_embed_bridge` build tag 下通过 go:embed 打包当前平台 sidecar，无 tag
+    构建保持外部查找；`rongcloudbridge.RegisterEmbedded` 解析顺序为显式路径 >
+    AGENTSBB_RONGCLOUD_BRIDGE > 内嵌 sidecar > 同目录 > PATH；首次使用时按版本+
+    sha256 命名释放到用户缓存目录（AGENTSBB_BRIDGE_CACHE_DIR 可覆盖）
+    `agentsbb/rongcloud-bridge`，临时文件原子 rename、0755 权限、已存在复用，
+    版本更新自动换新文件并清理旧文件；释放失败回落外部查找或保留错误。
+    发布流水线（agentsbb-release.yml）为每个矩阵平台构建 Node SEA sidecar 后以
+    tag 编 Go 主二进制，校验 --version 与 doctor 内嵌 sidecar 启动，并同时发布
+    Node SEA 旧产物与 agentsbb-go-* 灰度产物（旧别名不复制 go 产物，旧自更新链路
+    继续走 Node SEA，按设备切换 agentsbb-go-* 即灰度）。
 - 旧 Go CLI 合并：原 server/cmd/multica 拆为可复用 server/internal/legacycli（原
   multica 二进制入口保留为薄封装，原有命令/测试文件迁移），agentsbb 单一二进制
   同时挂载设备端与工作区命令。冲突映射：旧 login → auth login；旧 agent 子命令
@@ -182,5 +193,5 @@
    restart/logs/watchdog/install-service/uninstall。
 3. ACP/OpenCode serve、指令层、交互卡片与角色推荐已迁移；补 TS 测试样本 golden
    test 双跑对比与真机端到端验收。
-4. 将 sidecar 单文件 exe 通过 go:embed 打进 Go 主二进制，首次运行释放到缓存目录，
-   由 Go 负责生命周期和版本更新；发布流水线按平台产出双架构产物并做灰度。
+4. sidecar go:embed 释放与双产物发布/灰度通道已落地；后续补按设备/版本的灰度切流
+   与服务端升级目标联动、旧 TS 自更新退场。

@@ -10,6 +10,8 @@ package rongcloudbridge
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -144,12 +147,44 @@ func Start(ctx context.Context, opts Options) (*Bridge, error) {
 	return b, nil
 }
 
+// EmbeddedBinary is the sidecar executable baked into the Go binary at build
+// time (build tag agentsbb_embed_bridge).
+type EmbeddedBinary struct {
+	Data    []byte
+	Version string
+}
+
+var embeddedBinary atomic.Pointer[EmbeddedBinary]
+
+// RegisterEmbedded records the embedded sidecar bundle. Empty data is ignored
+// so non-embedded builds keep the external binary fallback path.
+func RegisterEmbedded(data []byte, version string) {
+	if len(data) == 0 {
+		return
+	}
+	embeddedBinary.Store(&EmbeddedBinary{Data: data, Version: version})
+}
+
+func EmbeddedRegistered() bool { return embeddedBinary.Load() != nil }
+
 func resolveBinary(explicit string) (string, error) {
+	return resolveBinaryWithEmbedded(explicit, embeddedBinary.Load())
+}
+
+func resolveBinaryWithEmbedded(explicit string, embedded *EmbeddedBinary) (string, error) {
 	if explicit != "" {
 		return explicit, nil
 	}
 	if env := os.Getenv("AGENTSBB_RONGCLOUD_BRIDGE"); env != "" {
 		return env, nil
+	}
+	var embedErr error
+	if embedded != nil && len(embedded.Data) > 0 {
+		path, err := extractEmbeddedBinary(embedded)
+		if err == nil {
+			return path, nil
+		}
+		embedErr = err
 	}
 	if exe, err := os.Executable(); err == nil {
 		dir := filepath.Dir(exe)
@@ -165,7 +200,110 @@ func resolveBinary(explicit string) (string, error) {
 	if p, err := exec.LookPath("agentsbb-rongcloud-bridge"); err == nil {
 		return p, nil
 	}
+	if embedErr != nil {
+		return "", fmt.Errorf("rongcloudbridge: extract embedded sidecar: %w", embedErr)
+	}
 	return "", errors.New("rongcloudbridge: sidecar binary not found (set AGENTSBB_RONGCLOUD_BRIDGE)")
+}
+
+func embeddedCacheDir() string {
+	if override := strings.TrimSpace(os.Getenv("AGENTSBB_BRIDGE_CACHE_DIR")); override != "" {
+		return override
+	}
+	if base, err := os.UserCacheDir(); err == nil && base != "" {
+		return filepath.Join(base, "agentsbb", "rongcloud-bridge")
+	}
+	return filepath.Join(os.TempDir(), "agentsbb-rongcloud-bridge")
+}
+
+func sanitizeBridgeVersion(version string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(version) {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+		if b.Len() >= 40 {
+			break
+		}
+	}
+	if b.Len() == 0 {
+		return "embedded"
+	}
+	return b.String()
+}
+
+func embeddedBridgeFilename(bundle *EmbeddedBinary) string {
+	sum := sha256.Sum256(bundle.Data)
+	hash := hex.EncodeToString(sum[:])[:16]
+	suffix := ""
+	if runtime.GOOS == "windows" {
+		suffix = ".exe"
+	}
+	return "agentsbb-rongcloud-bridge-" + sanitizeBridgeVersion(bundle.Version) + "-" + hash + suffix
+}
+
+func cleanupOldEmbeddedBridges(dir, keep string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == keep || strings.HasSuffix(name, ".tmp") {
+			continue
+		}
+		if strings.HasPrefix(name, "agentsbb-rongcloud-bridge-") {
+			_ = os.Remove(filepath.Join(dir, name))
+		}
+	}
+}
+
+func extractEmbeddedBinary(bundle *EmbeddedBinary) (string, error) {
+	dir := embeddedCacheDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	name := embeddedBridgeFilename(bundle)
+	target := filepath.Join(dir, name)
+	size := int64(len(bundle.Data))
+	if info, err := os.Stat(target); err == nil && !info.IsDir() && info.Size() == size {
+		cleanupOldEmbeddedBridges(dir, name)
+		return target, nil
+	}
+	tmp, err := os.CreateTemp(dir, ".agentsbb-bridge-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.Write(bundle.Data); err != nil {
+		_ = tmp.Close()
+		return "", err
+	}
+	if err := tmp.Chmod(0o755); err != nil {
+		_ = tmp.Close()
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmpName, target); err != nil {
+		if info, statErr := os.Stat(target); statErr == nil && !info.IsDir() && info.Size() == size {
+			cleanupOldEmbeddedBridges(dir, name)
+			return target, nil
+		}
+		if removeErr := os.Remove(target); removeErr == nil {
+			if retryErr := os.Rename(tmpName, target); retryErr == nil {
+				cleanupOldEmbeddedBridges(dir, name)
+				return target, nil
+			}
+		}
+		return "", err
+	}
+	cleanupOldEmbeddedBridges(dir, name)
+	return target, nil
 }
 
 func (b *Bridge) forwardStderr(r io.Reader, w io.Writer) {

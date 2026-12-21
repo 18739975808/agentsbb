@@ -42,14 +42,17 @@ jobs:
           - os: windows-latest
             name: windows-x64
             artifact: agentsbb-windows-x64.exe
+            go_artifact: agentsbb-go-windows-x64.exe
             source: dist/agentsbb.exe
           - os: ubuntu-latest
             name: linux-x64
             artifact: agentsbb-linux-x64
+            go_artifact: agentsbb-go-linux-x64
             source: dist/agentsbb
           - os: ubuntu-24.04-arm
             name: linux-arm64
             artifact: agentsbb-linux-arm64
+            go_artifact: agentsbb-go-linux-arm64
             source: dist/agentsbb
           # darwin-x64 (Intel) dropped: GitHub retired the macos-13 Intel
           # runners, so that matrix entry queues forever. Intel Macs are not
@@ -57,6 +60,7 @@ jobs:
           - os: macos-latest
             name: darwin-arm64
             artifact: agentsbb-darwin-arm64
+            go_artifact: agentsbb-go-darwin-arm64
             source: dist/agentsbb
     runs-on: ${{ matrix.os }}
     steps:
@@ -71,6 +75,12 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+          cache-dependency-path: server/go.sum
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -220,6 +230,59 @@ jobs:
             exit 1
           fi
 
+      # Gray channel: build the unified Go CLI with the RongCloud JS sidecar
+      # embedded. The Node SEA artifacts above stay the stable auto-update path;
+      # opting a device into agentsbb-go-* moves it onto the Go binary without
+      # changing the existing asset names or rollout order.
+      - name: Build Go CLI with embedded sidecar
+        shell: bash
+        env:
+          EXPECTED: ${{ steps.version.outputs.value }}
+          AGENTSBB_VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          set -euo pipefail
+          pnpm --filter @quukk/agentsbb-cli build:bridge
+          bridge="packages/agentsbb-cli/dist/agentsbb-rongcloud-bridge"
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            bridge="${bridge}.exe"
+          fi
+          if [[ ! -f "$bridge" ]]; then
+            echo "::error::build:bridge did not produce $bridge"
+            exit 1
+          fi
+          mkdir -p server/cmd/agentsbb/bridgeblobs
+          cp "$bridge" server/cmd/agentsbb/bridgeblobs/agentsbb-rongcloud-bridge.bin
+          out="${{ matrix.go_artifact }}"
+          built_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          (cd server && CGO_ENABLED=0 go build -buildvcs=false -tags agentsbb_embed_bridge \
+            -ldflags "-s -w -X main.version=${EXPECTED} -X main.commit=${GITHUB_SHA} -X main.date=${built_at} -X main.embeddedBridgeVersion=${EXPECTED}" \
+            -o "../${out}" ./cmd/agentsbb)
+          if [[ "${RUNNER_OS}" != "Windows" ]]; then
+            chmod +x "$out"
+          fi
+          ls -l "$out"
+
+      - name: Verify embedded Go CLI
+        shell: bash
+        env:
+          EXPECTED: ${{ steps.version.outputs.value }}
+        run: |
+          set -euo pipefail
+          artifact="${{ matrix.go_artifact }}"
+          out="$RUNNER_TEMP/go-cli-version.out"
+          err="$RUNNER_TEMP/go-cli-version.err"
+          rc=0
+          "$artifact" --version >"$out" 2>"$err" || rc=$?
+          actual="$(tr -d '\r' <"$out" | sed -n 's/^agentsbb //p' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | tail -n1 || true)"
+          echo "$artifact --version -> '$actual' (tag says '$EXPECTED'), exit=$rc"
+          if [[ "$rc" != "0" || "$actual" != "$EXPECTED" ]]; then
+            cat "$out" "$err" || true
+            echo "::error::embedded Go CLI version gate failed: exit=$rc version='$actual' expected='$EXPECTED'"
+            exit 1
+          fi
+          "$artifact" doctor >"$out" 2>"$err"
+          grep -q 'rongcloud bridge: ok' "$out" || { cat "$out" "$err" || true; echo "::error::embedded sidecar doctor check failed"; exit 1; }
+
       - name: Stage artifact
         shell: bash
         run: |
@@ -235,7 +298,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
-          path: ${{ matrix.artifact }}
+          path: |
+            ${{ matrix.artifact }}
+            ${{ matrix.go_artifact }}
           if-no-files-found: error
           retention-days: 7
 
@@ -294,6 +359,9 @@ jobs:
           set -euo pipefail
           cd artifacts
           for f in agentsbb-*; do
+            case "$f" in
+              agentsbb-go-*) continue ;;
+            esac
             legacy="clawmessenger-${f#agentsbb-}"
             cp -f "$f" "$legacy"
             echo "alias: $f -> $legacy"

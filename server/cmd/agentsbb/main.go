@@ -31,7 +31,11 @@ import (
 	"github.com/multica-ai/multica/server/internal/legacycli"
 )
 
-var version = "dev"
+var (
+	version = "dev"
+	commit  = "unknown"
+	date    = "unknown"
+)
 
 func normalizeServer(raw string) string {
 	if strings.TrimSpace(raw) == "" {
@@ -604,7 +608,7 @@ func main() {
 	runCmd.Flags().String("ops-agents", "", "ops agent only: comma-separated bound agent names")
 	root.AddCommand(runCmd)
 
-	legacycli.InstallForAgentsBB(root, version, "unknown", "unknown")
+	legacycli.InstallForAgentsBB(root, version, commit, date)
 	legacycli.AddWorkspaceAgentCommands(agentCmd)
 
 	if err := root.Execute(); err != nil {
