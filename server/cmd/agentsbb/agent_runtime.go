@@ -8,6 +8,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 
 	"github.com/multica-ai/multica/server/internal/devicecli/agents"
 	deviceapi "github.com/multica-ai/multica/server/internal/devicecli/api"
+	devartifacts "github.com/multica-ai/multica/server/internal/devicecli/artifacts"
 	"github.com/multica-ai/multica/server/internal/devicecli/permissions"
 	"github.com/multica-ai/multica/server/internal/devicecli/rongcloudbridge"
 	devruntime "github.com/multica-ai/multica/server/internal/devicecli/runtime"
@@ -171,6 +173,7 @@ func runAgentRuntimeCommand(cmd *cobra.Command, agentName, model, opsSuffix, ops
 
 	processedPath := stores.DefaultProcessedUIDsPath(creds.NodeID)
 	answeredPath := stores.DefaultAnsweredTurnsPath(creds.NodeID)
+	var artifactUploadWarned sync.Once
 	userModels := stores.NewFileUserModelStore(stores.DefaultUserModelsPath(selfUserID))
 	agentSessions := stores.NewFileAgentSessionStore(stores.DefaultAgentSessionsPath(selfUserID))
 	deviceModel := stores.NewFileAgentDefaultModelStore(stores.DefaultAgentDefaultModelPath(selfUserID))
@@ -191,6 +194,32 @@ func runAgentRuntimeCommand(cmd *cobra.Command, agentName, model, opsSuffix, ops
 		AgentName: execAgentName, AgentIdentity: identity,
 		ExecPath: execPath, Cwd: cwd, RunModel: model,
 		ReviseSourceDir: cwd,
+		ArtifactDir:     cwd,
+		UploadArtifact: func(ctx context.Context, artifact devartifacts.ProducedArtifact) (*devruntime.UploadedArtifact, error) {
+			if creds.NodeID == "" || creds.CredentialID == "" || creds.DeviceSecret == "" {
+				artifactUploadWarned.Do(func() {
+					logf("artifact upload disabled: this node has no device credential (pair/register first); agent-produced files cannot be attached")
+				})
+				return nil, nil
+			}
+			data, err := os.ReadFile(artifact.Path)
+			if err != nil {
+				return nil, err
+			}
+			result, err := api.UploadNodeFile(ctx, creds.NodeID, creds.CredentialID, creds.DeviceSecret, artifact.Name, data)
+			if err != nil {
+				return nil, err
+			}
+			name := result.Filename
+			if name == "" {
+				name = artifact.Name
+			}
+			contentType := result.Type
+			if contentType == "" {
+				contentType = "application/octet-stream"
+			}
+			return &devruntime.UploadedArtifact{URL: result.URL, Name: name, Size: result.Size, Type: contentType}, nil
+		},
 		NodeVersion:     version,
 		MachineOps:      machineOps, OpsBoundAgents: opsBoundAgents,
 		UserModels: userModels, AgentSessions: agentSessions,

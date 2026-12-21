@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -123,5 +124,69 @@ func TestHTTPErrorIncludesServerMessage(t *testing.T) {
 	_, err := New(srv.URL).RefreshToken(context.Background(), "node-9")
 	if err == nil || err.Error() != "POST /api/claw/refresh-token/node-9: HTTP 409: ticket already claimed" {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestUploadNodeFile(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/claw/node-files" {
+			t.Errorf("request = %s %s", r.Method, r.URL.Path)
+		}
+		if err := r.ParseMultipartForm(1 << 20); err != nil {
+			t.Errorf("parse multipart: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if r.FormValue("nodeId") != "node-9" || r.FormValue("credentialId") != "cred-9" || r.FormValue("secret") != "sec-9" {
+			t.Errorf("form credentials = %q %q %q", r.FormValue("nodeId"), r.FormValue("credentialId"), r.FormValue("secret"))
+		}
+		file, header, err := r.FormFile("file")
+		if err != nil {
+			t.Errorf("form file: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		defer file.Close()
+		data, _ := io.ReadAll(file)
+		if header.Filename != "报告.md" || string(data) != "hello" {
+			t.Errorf("uploaded = %q %q", header.Filename, string(data))
+		}
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"code": 0,
+			"data": map[string]interface{}{
+				"url": "/api/claw/files/key-1", "key": "key-1", "filename": "报告.md",
+				"type": "text/markdown", "size": 5,
+			},
+		})
+	}))
+	defer srv.Close()
+	result, err := New(srv.URL).UploadNodeFile(context.Background(), "node-9", "cred-9", "sec-9", "报告.md", []byte("hello"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.URL != "/api/claw/files/key-1" || result.Key != "key-1" || result.Filename != "报告.md" ||
+		result.Type != "text/markdown" || result.Size != 5 {
+		t.Fatalf("upload result = %+v", result)
+	}
+}
+
+func TestUploadNodeFileErrors(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"code": 413, "message": "file too large"})
+	}))
+	defer srv.Close()
+	if _, err := New(srv.URL).UploadNodeFile(context.Background(), "n", "c", "s", "a.txt", []byte("x")); err == nil ||
+		err.Error() != "POST /api/claw/node-files: HTTP 413: file too large" {
+		t.Fatalf("upload error = %v", err)
+	}
+
+	srvMissing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"code": 500, "message": "unexpected response shape"})
+	}))
+	defer srvMissing.Close()
+	if _, err := New(srvMissing.URL).UploadNodeFile(context.Background(), "n", "c", "s", "a.txt", []byte("x")); err == nil ||
+		err.Error() != "POST /api/claw/node-files: unexpected response shape" {
+		t.Fatalf("missing-url error = %v", err)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/url"
 	"strings"
@@ -120,10 +121,10 @@ type DeviceUpgradeIntent struct {
 }
 
 type DeviceControlSnapshot struct {
-	Agents               []AgentControlState
-	OwnerUserID          string
-	OwnerUserIDPresent   bool
-	Upgrade              *DeviceUpgradeIntent
+	Agents             []AgentControlState
+	OwnerUserID        string
+	OwnerUserIDPresent bool
+	Upgrade            *DeviceUpgradeIntent
 }
 
 type DeviceControlReport struct {
@@ -521,4 +522,89 @@ func (c *Client) ReportDeviceUpgrade(ctx context.Context, nodeID, credentialID, 
 		return nil
 	}
 	return err
+}
+
+type NodeFileUploadResult struct {
+	URL      string `json:"url"`
+	Key      string `json:"key"`
+	Filename string `json:"filename"`
+	Type     string `json:"type"`
+	Size     int64  `json:"size"`
+}
+
+// UploadNodeFile uploads an agent-produced file to POST /api/claw/node-files.
+// The device credential travels as multipart fields alongside the file.
+func (c *Client) UploadNodeFile(ctx context.Context, nodeID, credentialID, secret, filename string, data []byte) (NodeFileUploadResult, error) {
+	var result NodeFileUploadResult
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	for _, field := range []struct{ name, value string }{
+		{"nodeId", nodeID}, {"credentialId", credentialID}, {"secret", secret},
+	} {
+		if err := writer.WriteField(field.name, field.value); err != nil {
+			return result, err
+		}
+	}
+	part, err := writer.CreateFormFile("file", filename)
+	if err != nil {
+		return result, err
+	}
+	if _, err := part.Write(data); err != nil {
+		return result, err
+	}
+	if err := writer.Close(); err != nil {
+		return result, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/api/claw/node-files", &body)
+	if err != nil {
+		return result, err
+	}
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	client := c.HTTP
+	if client == nil {
+		client = &http.Client{Timeout: 2 * time.Minute}
+	} else {
+		copied := *client
+		copied.Timeout = 2 * time.Minute
+		client = &copied
+	}
+	res, err := client.Do(req)
+	if err != nil {
+		return result, fmt.Errorf("POST /api/claw/node-files: %w", err)
+	}
+	defer res.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(res.Body, 4<<20))
+	if err != nil {
+		return result, fmt.Errorf("POST /api/claw/node-files: read response: %w", err)
+	}
+	var parsed map[string]interface{}
+	parseErr := json.Unmarshal(raw, &parsed)
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		detail := ""
+		if parseErr == nil {
+			if message, ok := parsed["message"].(string); ok && message != "" {
+				detail = ": " + message
+			}
+		}
+		return result, fmt.Errorf("POST /api/claw/node-files: HTTP %d%s", res.StatusCode, detail)
+	}
+	if parseErr != nil {
+		return result, fmt.Errorf("POST /api/claw/node-files: decode response: %w", parseErr)
+	}
+	dataMap := pickMap(parsed)
+	result.URL = stringField(dataMap, "url")
+	result.Key = stringField(dataMap, "key")
+	result.Filename = stringField(dataMap, "filename")
+	result.Type = stringField(dataMap, "type")
+	if size, ok := dataMap["size"].(float64); ok {
+		result.Size = int64(size)
+	}
+	if result.URL == "" {
+		message, _ := parsed["message"].(string)
+		if message == "" {
+			message = "unexpected response shape"
+		}
+		return result, fmt.Errorf("POST /api/claw/node-files: %s", message)
+	}
+	return result, nil
 }

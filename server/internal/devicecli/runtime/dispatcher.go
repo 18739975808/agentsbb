@@ -18,6 +18,7 @@ import (
 
 	"github.com/multica-ai/multica/server/internal/devicecli/activity"
 	"github.com/multica-ai/multica/server/internal/devicecli/agentrun"
+	"github.com/multica-ai/multica/server/internal/devicecli/artifacts"
 	"github.com/multica-ai/multica/server/internal/devicecli/cards"
 	"github.com/multica-ai/multica/server/internal/devicecli/chatstream"
 	"github.com/multica-ai/multica/server/internal/devicecli/opsscope"
@@ -47,6 +48,8 @@ type DispatcherDeps struct {
 	ExecPath           string
 	Cwd                string
 	ReviseSourceDir    string
+	ArtifactDir        string
+	UploadArtifact     func(ctx context.Context, artifact artifacts.ProducedArtifact) (*UploadedArtifact, error)
 	RunModel           string
 	MachineOps         bool
 	OpsBoundAgents     []string
@@ -1173,6 +1176,7 @@ func (d *Dispatcher) runStreamedTurn(ctx context.Context, req streamTurnRequest)
 		}
 		d.mu.Unlock()
 	}()
+	artifactSnapshot := d.snapshotArtifacts()
 
 	if d.deps.SendStream == nil {
 		out, err := d.withSessionResume(turnCtx, req.sessionKey, func(resumeID string) (string, error) {
@@ -1191,14 +1195,18 @@ func (d *Dispatcher) runStreamedTurn(ctx context.Context, req streamTurnRequest)
 			}
 			return nil
 		}
+		uploaded := d.collectArtifacts(ctx, artifactSnapshot)
+		out = d.ensureVisibleReply(out, uploaded)
 		if req.conversationType == 1 {
 			out = d.emitInteractionCardsFromText(ctx, out, req.requesterID, interactionSessionKey(req))
 		}
 		if req.fallback != nil {
 			if err := req.fallback(out); err != nil {
 				d.logf("fallback send failed: %v", err)
+				return nil
 			}
 		}
+		d.sendArtifactMessages(ctx, req.conversationType, req.conversationID, uploaded)
 		return nil
 	}
 
@@ -1336,10 +1344,12 @@ func (d *Dispatcher) runStreamedTurn(ctx context.Context, req streamTurnRequest)
 		}
 		return nil
 	}
+	uploaded := d.collectArtifacts(ctx, artifactSnapshot)
 	visibleText := out
 	if visibleText == "" {
 		visibleText = snapshot
 	}
+	visibleText = d.ensureVisibleReply(visibleText, uploaded)
 	if req.conversationType == 1 {
 		visibleText = d.emitInteractionCardsFromText(ctx, visibleText, req.requesterID, interactionSessionKey(req))
 	}
@@ -1361,5 +1371,6 @@ func (d *Dispatcher) runStreamedTurn(ctx context.Context, req streamTurnRequest)
 			RequesterID: req.requesterID, ConversationType: req.conversationType, ConversationID: req.conversationID,
 		})
 	}
+	d.sendArtifactMessages(ctx, req.conversationType, req.conversationID, uploaded)
 	return nil
 }
