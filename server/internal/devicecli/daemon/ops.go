@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	logRotateBytes       = 10 << 20
+	logRotateBytes       = 5 << 20
 	watchdogLoopPIDFile  = "watchdog-loop.pid"
 	watchdogLoopInterval = 30 * time.Second
 )

@@ -39,7 +39,12 @@
   watchdog-loop.pid 单实例锁）、daemon start|stop|restart|status|logs|watchdog；stop 在
   Windows 使用 taskkill /T /F，Unix 先 SIGTERM 再 15s 后 SIGKILL；日志轮转与
   supervisor.log 兼容。run 运行时目前仍是占位命令（返回明确错误），待下一阶段接入
-  Agent/IM 派发；install-service/uninstall 尚未迁移。
+  Agent/IM 派发。
+- install-service / uninstall 迁移：Windows 登录自启 VBS（含模板标记、schtasks 每 5 分钟
+  watchdog 计划任务与失败降级常驻 watchdog loop 行）+ uninstall 删除任务/脚本；Linux
+  systemd user/system unit（WorkingDirectory 裸写、Restart=always）+ enable --now /
+  disable --now；macOS LaunchAgent plist（launchctl load/unload）；status 读取真实
+  autostart 状态。暂未迁移 Windows 自启 VBS 的崩溃自愈块与旧品牌自启项清理。
 - 旧 Go CLI 合并待处理同名命令语义：agent（旧=工作区智能体管理 / 新=按账号启停）、
   login（旧=登录工作区 / 新=刷新设备 IM token）、daemon（旧=工作区任务守护进程 /
   新=设备 supervisor）、update（旧=multica 更新 / 新=agentsbb 自更新）。确定映射

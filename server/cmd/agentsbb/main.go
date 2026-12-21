@@ -447,6 +447,32 @@ func main() {
 	watchdogCmd.Flags().BoolVar(&watchdogLoopFlag, "loop", false, "run as a resident watchdog loop")
 	root.AddCommand(watchdogCmd)
 
+	installServiceCmd := &cobra.Command{
+		Use:           "install-service",
+		Short:         "Install autostart so the supervisor returns after a reboot (systemd / launchd / Windows logon)",
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return daemon.InstallService(daemon.DefaultPaths(), daemon.StartOptions{
+				Model: startModel, Workdir: startWorkdir,
+			}, cmd.OutOrStdout(), cmd.ErrOrStderr())
+		},
+	}
+	installServiceCmd.Flags().StringVar(&startModel, "model", "", "model override passed through to the agent CLI")
+	installServiceCmd.Flags().StringVar(&startWorkdir, "workdir", "", "working directory for agent turns")
+	root.AddCommand(installServiceCmd)
+
+	uninstallCmd := &cobra.Command{
+		Use:           "uninstall",
+		Short:         "Remove the autostart entry (leaves the binary and the logs alone)",
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return daemon.Uninstall(daemon.DefaultPaths(), cmd.OutOrStdout(), cmd.ErrOrStderr())
+		},
+	}
+	root.AddCommand(uninstallCmd)
+
 	statusCmd := &cobra.Command{
 		Use:           "status",
 		Short:         "Show stored identity and whether the supervisor is running",
@@ -498,7 +524,7 @@ func main() {
 
 	daemonCmd := &cobra.Command{
 		Use:           "daemon <action>",
-		Short:         "Background-supervisor actions: start | stop | restart | status | logs | watchdog (install-service/uninstall pending migration)",
+		Short:         "Background-supervisor actions: start | stop | restart | status | logs | watchdog | install-service | uninstall",
 		Args:          cobra.RangeArgs(1, 2),
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -523,8 +549,12 @@ func main() {
 				}
 				_, err := daemon.Watchdog(cmd.Context(), daemon.DefaultPaths(), opts, cmd.OutOrStdout(), cmd.ErrOrStderr())
 				return err
+			case "install-service":
+				return daemon.InstallService(daemon.DefaultPaths(), opts, cmd.OutOrStdout(), cmd.ErrOrStderr())
+			case "uninstall":
+				return daemon.Uninstall(daemon.DefaultPaths(), cmd.OutOrStdout(), cmd.ErrOrStderr())
 			default:
-				return fmt.Errorf("unknown or not-yet-migrated daemon action '%s'; currently supported: start | stop | restart | status | logs | watchdog", args[0])
+				return fmt.Errorf("unknown daemon action '%s'; currently supported: start | stop | restart | status | logs | watchdog | install-service | uninstall", args[0])
 			}
 		},
 	}

@@ -3,9 +3,12 @@
 package daemon
 
 import (
+	"os"
 	"syscall"
 	"time"
 )
+
+func isRoot() bool { return os.Geteuid() == 0 }
 
 func detachSysProcAttr() *syscall.SysProcAttr {
 	return &syscall.SysProcAttr{Setsid: true}

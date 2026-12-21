@@ -128,7 +128,7 @@ func LogFiles(paths Paths) []string {
 }
 
 func Status(paths Paths) StatusReport {
-	report := StatusReport{Logs: LogFiles(paths), Agents: []string{}}
+	report := StatusReport{Logs: LogFiles(paths), Agents: []string{}, Autostart: AutostartDescription(paths)}
 	st := ReadState(paths)
 	pidFile := ReadPID(paths.PidFile)
 	lockPid := ReadPID(paths.LockFile)

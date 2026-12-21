@@ -10,6 +10,8 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+func isRoot() bool { return false }
+
 func detachSysProcAttr() *syscall.SysProcAttr {
 	return &syscall.SysProcAttr{
 		HideWindow:    true,
