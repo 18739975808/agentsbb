@@ -22,6 +22,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/multica-ai/multica/server/internal/devicecli/agentinfo"
 	"github.com/multica-ai/multica/server/internal/devicecli/agents"
 	deviceapi "github.com/multica-ai/multica/server/internal/devicecli/api"
 	"github.com/multica-ai/multica/server/internal/devicecli/daemon"
@@ -179,6 +180,9 @@ func main() {
 			server = normalizeServer(server)
 			client := deviceapi.New(server)
 			machineID := state.MachineID("")
+			if _, err := ensureOpencodeInstalled(nil); err != nil {
+				fmt.Fprintf(cmd.ErrOrStderr(), "opencode install failed: %v\n", err)
+			}
 			found := agents.Discover(nil)
 			agentNames := make([]string, 0, len(found))
 			for _, item := range found {
@@ -375,32 +379,41 @@ func main() {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			action := strings.ToLower(strings.TrimSpace(args[0]))
 			if action != "start" && action != "stop" && action != "restart" {
-				return fmt.Errorf("unknown action '%s'; try: start | stop | restart", args[0])
-			}
-			target := ""
-			if len(args) > 1 {
-				target = strings.TrimSpace(args[1])
-			}
-			if target == "" {
-				target = strings.TrimSpace(os.Getenv("AGENTSBB_OPS_SCOPE"))
-			}
-			if target == "" {
-				return fmt.Errorf("which agent? e.g. agentsbb agent restart opencode")
+				return silentOutput(cmd, fmt.Sprintf("unknown action '%s'; try: start | stop | restart", args[0]))
 			}
 			creds, err := loadDeviceCredentials()
 			if err != nil {
 				return err
 			}
 			if creds == nil {
-				return fmt.Errorf("not registered; run agentsbb pair first")
+				return silentOutput(cmd, "not registered; run agentsbb pair first")
 			}
 			if creds.CredentialID == "" || creds.DeviceSecret == "" {
-				return fmt.Errorf("no device credential; run agentsbb pair on this device first")
+				return silentOutput(cmd, "no device credential; run agentsbb pair on this device first")
+			}
+			scope := currentOpsScope()
+			scopeAgent := ""
+			if scope != "" {
+				scopeAgent = opsScopeAgentName(scope)
+			}
+			target := scopeAgent
+			if len(args) > 1 {
+				target = strings.TrimSpace(args[1])
+			}
+			if target == "" {
+				return silentOutput(cmd, "which agent? e.g. agentsbb agent restart opencode")
+			}
+			if scopeAgent != "" && target != scopeAgent {
+				return silentOutput(cmd, opsScopeTargetRejection(scopeAgent, target))
+			}
+			if scopeAgent == "" && isOpsChild() {
+				return silentOutput(cmd, "本轮还没确定要操作哪个智能体（用户没有点名）。\n"+
+					"先用一句话问用户要操作哪一个，得到明确答复后再执行 `agentsbb agent <start|stop|restart> <name>`。")
 			}
 			client := deviceapi.New(normalizeServer(creds.ServerURL))
 			result, err := client.SetDeviceControl(cmd.Context(), creds.NodeID, creds.CredentialID, creds.DeviceSecret, target, action)
 			if err != nil {
-				return err
+				return silentOutput(cmd, agentControlErrorText(err.Error(), target, scopeAgent))
 			}
 			verb := "启动"
 			if action == "stop" {
@@ -436,17 +449,30 @@ func main() {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if rejection := supervisedSelfKillRejection("stop"); rejection != "" {
+				return silentOutput(cmd, rejection)
+			}
+			if rejection := wholeMachineActionRejection("stop"); rejection != "" {
+				return silentOutput(cmd, rejection)
+			}
 			return daemon.Stop(daemon.DefaultPaths(), cmd.OutOrStdout(), cmd.ErrOrStderr())
 		},
 	}
 	root.AddCommand(stopCmd)
 
+	var restartAllAgents bool
 	restartCmd := &cobra.Command{
 		Use:           "restart",
 		Short:         "Restart the background supervisor",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if rejection := supervisedSelfKillRejection("restart"); rejection != "" {
+				return silentOutput(cmd, rejection)
+			}
+			if rejection := wholeMachineActionRejection("restart"); rejection != "" && !restartAllAgents {
+				return silentOutput(cmd, rejection)
+			}
 			return daemon.Restart(cmd.Context(), daemon.DefaultPaths(), daemon.StartOptions{
 				Model: startModel, Workdir: startWorkdir,
 			}, cmd.OutOrStdout(), cmd.ErrOrStderr())
@@ -454,6 +480,7 @@ func main() {
 	}
 	restartCmd.Flags().StringVar(&startModel, "model", "", "model override passed through to the agent CLI")
 	restartCmd.Flags().StringVar(&startWorkdir, "workdir", "", "working directory for agent turns")
+	restartCmd.Flags().BoolVar(&restartAllAgents, "all-agents", false, "restart every agent on this machine")
 	root.AddCommand(restartCmd)
 
 	var watchdogLoopFlag bool
@@ -524,7 +551,11 @@ func main() {
 				fmt.Fprintf(cmd.OutOrStdout(), "node: %s\nserver: %s\ntoken: %s\n", creds.NodeID, creds.ServerURL, tokenState)
 			}
 			paths := daemon.DefaultPaths()
-			fmt.Fprint(cmd.OutOrStdout(), daemon.FormatStatus(daemon.Status(paths), paths))
+			report := daemon.Status(paths)
+			if scope := currentOpsScope(); scope != "" {
+				report.Agents = filterStatusAgents(report.Agents, scope)
+			}
+			fmt.Fprint(cmd.OutOrStdout(), daemon.FormatStatus(report, paths))
 			return nil
 		},
 	}
@@ -565,8 +596,14 @@ func main() {
 			case "start":
 				return daemon.Start(cmd.Context(), daemon.DefaultPaths(), opts, cmd.OutOrStdout(), cmd.ErrOrStderr())
 			case "stop":
+				if rejection := wholeMachineActionRejection("stop"); rejection != "" {
+					return silentOutput(cmd, rejection)
+				}
 				return daemon.Stop(daemon.DefaultPaths(), cmd.OutOrStdout(), cmd.ErrOrStderr())
 			case "restart":
+				if rejection := wholeMachineActionRejection("restart"); rejection != "" && !restartAllAgents {
+					return silentOutput(cmd, rejection)
+				}
 				return daemon.Restart(cmd.Context(), daemon.DefaultPaths(), opts, cmd.OutOrStdout(), cmd.ErrOrStderr())
 			case "status":
 				return statusCmd.RunE(cmd, nil)
@@ -593,6 +630,7 @@ func main() {
 	daemonCmd.Flags().StringVar(&startWorkdir, "workdir", "", "working directory for agent turns")
 	daemonCmd.Flags().IntVar(&logLines, "lines", 40, "lines to show for daemon logs")
 	daemonCmd.Flags().BoolVar(&watchdogLoopFlag, "loop", false, "watchdog only: run as a resident loop")
+	daemonCmd.Flags().BoolVar(&restartAllAgents, "all-agents", false, "restart only: restart every agent on this machine")
 	root.AddCommand(daemonCmd)
 
 	runCmd := &cobra.Command{
@@ -652,7 +690,7 @@ func hostnameOrUnknown() string {
 }
 
 func loadDeviceCredentials() (*state.StoredCredentials, error) {
-	if raw := strings.TrimSpace(os.Getenv("AGENTSBB_AGENT_CREDS")); raw != "" {
+	if raw := strings.TrimSpace(envCompat("AGENT_CREDS")); raw != "" {
 		var creds state.StoredCredentials
 		if err := json.Unmarshal([]byte(raw), &creds); err == nil {
 			creds = state.MigrateServerURL(creds)
@@ -663,11 +701,9 @@ func loadDeviceCredentials() (*state.StoredCredentials, error) {
 }
 
 func allowDuplicateSupervisor() bool {
-	for _, key := range []string{"AGENTSBB_ALLOW_DUPLICATE_SUPERVISOR", "CLAWMESSENGER_ALLOW_DUPLICATE_SUPERVISOR"} {
-		switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
-		case "1", "true", "yes", "on":
-			return true
-		}
+	switch strings.ToLower(strings.TrimSpace(envCompat("ALLOW_DUPLICATE_SUPERVISOR"))) {
+	case "1", "true", "yes", "on":
+		return true
 	}
 	return false
 }
@@ -746,10 +782,13 @@ func runSupervisorCommand(cmd *cobra.Command, model string) error {
 		Workdir:       cwd,
 		Model:         model,
 		UpgradeTarget: exe,
-		API:           client,
-		Spawn:         supervisor.ExecSpawner(exe),
-		Stdout:        cmd.OutOrStdout(),
-		Stderr:        cmd.ErrOrStderr(),
+		AgentCliInfoProbe: agentinfo.NewProbe(agentinfo.Options{
+			Logf: func(message string) { fmt.Fprintln(cmd.ErrOrStderr(), message) },
+		}),
+		API:    client,
+		Spawn:  supervisor.ExecSpawner(exe),
+		Stdout: cmd.OutOrStdout(),
+		Stderr: cmd.ErrOrStderr(),
 		OnStarted: func(agentKeys []string) {
 			stateWritten = true
 			if err := daemon.WriteState(paths, daemon.SupervisorState{

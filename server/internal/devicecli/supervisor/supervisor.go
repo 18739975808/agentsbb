@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/multica-ai/multica/server/internal/devicecli/agentinfo"
 	"github.com/multica-ai/multica/server/internal/devicecli/agentrun"
 	"github.com/multica-ai/multica/server/internal/devicecli/agents"
 	deviceapi "github.com/multica-ai/multica/server/internal/devicecli/api"
@@ -83,6 +84,7 @@ type Options struct {
 	UpgradeInflightPath    string
 	UpgradeHTTPClient      *http.Client
 	Relaunch               func(target string, waitPID int, model, workdir string) error
+	AgentCliInfoProbe      *agentinfo.Probe
 	API                    API
 	Spawn                  SpawnFunc
 	Discover               func() []agents.AgentInfo
@@ -486,8 +488,19 @@ func (s *Supervisor) snapshotEntriesLocked() []SnapshotEntry {
 func (s *Supervisor) pollOnce(ctx context.Context) {
 	s.flushPendingReports()
 	s.mu.Lock()
-	observed := ObservedAgentStates(s.snapshotEntriesLocked(), s.bound)
+	boundCopy := append([]string(nil), s.bound...)
+	observed := ObservedAgentStates(s.snapshotEntriesLocked(), boundCopy)
 	s.mu.Unlock()
+	if probe := s.opts.AgentCliInfoProbe; probe != nil {
+		probe.Refresh(boundCopy, false)
+		infoByAgent := probe.Snapshot()
+		for i := range observed {
+			if info, ok := infoByAgent[observed[i].Agent]; ok {
+				observed[i].CLIPath = info.CLIPath
+				observed[i].CLIVersion = info.CLIVersion
+			}
+		}
+	}
 	snapshot, err := s.opts.API.FetchDeviceControl(ctx, s.opts.NodeID, s.opts.CredentialID, s.opts.DeviceSecret, s.controlReport(observed))
 	if err != nil {
 		s.logf("supervisor: control poll failed: %v\n", err)

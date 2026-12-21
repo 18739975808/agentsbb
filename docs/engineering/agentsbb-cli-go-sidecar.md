@@ -193,6 +193,14 @@
     SUPERWAGIE_PREINSTALL=0 关闭）；权限快照下发 workDir 并覆盖该 agent 的
     运行 cwd/产物目录（Codex 按是否配置 workDir 选择沙箱与 elevated 参数）；
     pair 新增 --agents 显式上报清单（含虚拟平台）。
+  - 命令层保护与运行时能力补齐：supervisor 注入的托管子进程拒绝整机
+    stop/restart（update 仅交换不重启）；运维作用域限制整机动作/跨智能体操作、
+    status 仅展示本作用域条目，机器级 ops 读取 scope.json；ops 自动安装 opencode、
+    写入服务范围 AGENTS.md 并按探测到的 shell 在 opencode.json 钉住 git-bash；
+    设备端模型目录加载器按 agent 能力矩阵运行 CLI 列举命令（opencode/openclaw/
+    qwenpaw/zeroclaw/cursor-agent/dsh/agy/pi/omp/grok/kimi 等）、合并静态 Claude
+    目录与 Hermes 端点 /models 探测并缓存；supervisor 每轮上报 agent CLI 路径与
+    版本（agent-cli-info.json 6 小时缓存）；控制快照兼容 camelCase/snake_case。
 - 旧 Go CLI 合并：原 server/cmd/multica 拆为可复用 server/internal/legacycli（原
   multica 二进制入口保留为薄封装，原有命令/测试文件迁移），agentsbb 单一二进制
   同时挂载设备端与工作区命令。冲突映射：旧 login → auth login；旧 agent 子命令

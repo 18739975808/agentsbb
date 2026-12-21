@@ -97,7 +97,7 @@ func resolveServerUpgradeIntent(ctx context.Context, current string) (*deviceapi
 	}
 	client := deviceapi.New(normalizeServer(creds.ServerURL))
 	snapshot, err := client.FetchDeviceControl(ctx, creds.NodeID, creds.CredentialID, creds.DeviceSecret, deviceapi.DeviceControlReport{
-		Version: current, Platform: platformTag(),
+		Version: current, Platform: platformName(),
 	})
 	if err != nil || snapshot.Upgrade == nil {
 		return nil, ""
@@ -208,10 +208,7 @@ func runUpdateCommand(cmd *cobra.Command, check, force, noRestart bool) error {
 		fmt.Fprintln(out, "it takes effect on the next start — run `agentsbb restart`")
 		return nil
 	}
-	supervised := strings.TrimSpace(os.Getenv("AGENTSBB_SUPERVISED"))
-	if supervised == "" {
-		supervised = strings.TrimSpace(os.Getenv("CLAWMESSENGER_SUPERVISED"))
-	}
+	selfKill := supervisedSelfKillRejection("update")
 	applied := selfupdate.ApplyStagedUpdate(target, runtime.GOOS)
 	if !applied.Applied {
 		message := fmt.Sprintf("could not swap in %s: %s", staged.Version, applied.Reason)
@@ -225,8 +222,8 @@ func runUpdateCommand(cmd *cobra.Command, check, force, noRestart bool) error {
 		return fmt.Errorf("%s", message)
 	}
 	fmt.Fprintf(out, "applied %s to %s\n", staged.Version, target)
-	if supervised != "" {
-		fmt.Fprintln(out, "agentsbb update: running inside a supervised agent process; the swap takes effect after the supervisor restarts (or on the next start)")
+	if selfKill != "" {
+		fmt.Fprintln(out, selfKill)
 		return nil
 	}
 	paths := daemon.DefaultPaths()

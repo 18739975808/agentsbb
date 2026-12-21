@@ -103,6 +103,60 @@ type AgentControlState struct {
 	WorkDir         *string `json:"workDir,omitempty"`
 }
 
+// UnmarshalJSON accepts both the camelCase control response fields and the
+// snake_case variants older/newer server versions emit (mirrors
+// parseControlPermissions in agent-permissions.ts).
+func (a *AgentControlState) UnmarshalJSON(data []byte) error {
+	type alias AgentControlState
+	var primary alias
+	if err := json.Unmarshal(data, &primary); err != nil {
+		return err
+	}
+	var snake struct {
+		NodeID          string  `json:"node_id"`
+		DesiredState    string  `json:"desired_state"`
+		AllowPrivate    *bool   `json:"allow_private"`
+		AllowGroup      *bool   `json:"allow_group"`
+		AllowDiscussion *bool   `json:"allow_discussion"`
+		AllowChatroom   *bool   `json:"allow_chatroom"`
+		AllowFs         *bool   `json:"allow_fs"`
+		BehaviorPrompt  string  `json:"behavior_prompt"`
+		WorkDir         *string `json:"work_dir"`
+	}
+	if err := json.Unmarshal(data, &snake); err != nil {
+		return err
+	}
+	if primary.NodeID == "" {
+		primary.NodeID = snake.NodeID
+	}
+	if primary.DesiredState == "" {
+		primary.DesiredState = snake.DesiredState
+	}
+	if primary.AllowPrivate == nil {
+		primary.AllowPrivate = snake.AllowPrivate
+	}
+	if primary.AllowGroup == nil {
+		primary.AllowGroup = snake.AllowGroup
+	}
+	if primary.AllowDiscussion == nil {
+		primary.AllowDiscussion = snake.AllowDiscussion
+	}
+	if primary.AllowChatroom == nil {
+		primary.AllowChatroom = snake.AllowChatroom
+	}
+	if primary.AllowFs == nil {
+		primary.AllowFs = snake.AllowFs
+	}
+	if primary.BehaviorPrompt == "" {
+		primary.BehaviorPrompt = snake.BehaviorPrompt
+	}
+	if primary.WorkDir == nil {
+		primary.WorkDir = snake.WorkDir
+	}
+	*a = AgentControlState(primary)
+	return nil
+}
+
 type ObservedAgentState struct {
 	Agent      string `json:"agent"`
 	State      string `json:"state"`

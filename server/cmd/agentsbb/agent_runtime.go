@@ -17,6 +17,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/devicecli/agents"
 	deviceapi "github.com/multica-ai/multica/server/internal/devicecli/api"
 	devartifacts "github.com/multica-ai/multica/server/internal/devicecli/artifacts"
+	"github.com/multica-ai/multica/server/internal/devicecli/modelcatalog"
 	"github.com/multica-ai/multica/server/internal/devicecli/permissions"
 	"github.com/multica-ai/multica/server/internal/devicecli/rongcloudbridge"
 	devruntime "github.com/multica-ai/multica/server/internal/devicecli/runtime"
@@ -115,16 +116,21 @@ func runAgentRuntimeCommand(cmd *cobra.Command, agentName, model, opsSuffix, ops
 	} else if agentName == "ops" {
 		execAgentName = "opencode"
 		identity = "ops"
-		execPath = findAgentExecutable(discovered, "opencode")
-		if execPath == "" {
-			return errors.New("agent CLI opencode not found on PATH; install opencode before starting ops")
+		opencode, err := ensureOpencodeInstalled(func(format string, args ...interface{}) {
+			fmt.Fprintf(cmd.ErrOrStderr(), format+"\n", args...)
+		})
+		if err != nil {
+			return err
 		}
+		execPath = opencode.Path
 		base := filepath.Join(state.StateHome(), "ops")
+		var workdirOpts opsWorkdirOptions
 		if opsSuffix != "" {
 			if !validOpsSuffix(opsSuffix) {
 				return fmt.Errorf("invalid --ops-suffix %q: only [A-Za-z0-9_-] allowed", opsSuffix)
 			}
 			cwd = filepath.Join(base, opsSuffix)
+			workdirOpts = opsWorkdirOptions{OpsFor: opsSuffix, AgentName: agentNameFromRcUser(opsSuffix)}
 		} else {
 			cwd = base
 			machineOps = true
@@ -133,9 +139,10 @@ func runAgentRuntimeCommand(cmd *cobra.Command, agentName, model, opsSuffix, ops
 					opsBoundAgents = append(opsBoundAgents, trimmed)
 				}
 			}
+			workdirOpts = opsWorkdirOptions{BoundAgents: opsBoundAgents}
 		}
-		if err := os.MkdirAll(cwd, 0o755); err != nil {
-			return fmt.Errorf("create ops workdir: %w", err)
+		if err := setupOpsWorkdir(cwd, workdirOpts); err != nil {
+			return fmt.Errorf("setup ops workdir: %w", err)
 		}
 	} else {
 		execPath = findAgentExecutable(discovered, agentName)
@@ -191,6 +198,16 @@ func runAgentRuntimeCommand(cmd *cobra.Command, agentName, model, opsSuffix, ops
 	agentSessions := stores.NewFileAgentSessionStore(stores.DefaultAgentSessionsPath(selfUserID))
 	deviceModel := stores.NewFileAgentDefaultModelStore(stores.DefaultAgentDefaultModelPath(selfUserID))
 	answeredTurns := stores.NewAnsweredTurnStore(stores.AnsweredTurnStoreOpts{Path: answeredPath})
+	modelLoader := modelcatalog.NewLoader(modelcatalog.Options{
+		AgentName: execAgentName, ExecPath: execPath, Cwd: effectiveCwd,
+		Logger: func(message string) { logf("%s", message) },
+		ReadAgentDefaultModel: func() string {
+			if value, ok := deviceModel.Get(); ok {
+				return value
+			}
+			return ""
+		},
+	})
 
 	transport := &bridgeLoopTransport{
 		bridge: bridge, selfUserID: selfUserID, inbound: make(chan devruntime.InboundIMMessage, 128),
@@ -237,18 +254,38 @@ func runAgentRuntimeCommand(cmd *cobra.Command, agentName, model, opsSuffix, ops
 		MachineOps:  machineOps, OpsBoundAgents: opsBoundAgents,
 		UserModels: userModels, AgentSessions: agentSessions,
 		AgentDefaultModel: deviceModel, AnsweredTurns: answeredTurns,
+		LoadModelCatalog: func(ctx context.Context, force bool) (interface{}, []interface{}, error) {
+			catalog := modelLoader.Load(ctx, force)
+			var defaultModel interface{}
+			if catalog.DefaultModel != nil {
+				defaultModel = *catalog.DefaultModel
+			}
+			providers := make([]interface{}, 0, len(catalog.Providers))
+			for _, provider := range catalog.Providers {
+				providers = append(providers, provider)
+			}
+			return defaultModel, providers, nil
+		},
 		PermissionNodeID: creds.NodeID,
 		PermissionSnapshot: func() *permissions.Snapshot {
 			return permissions.LoadSnapshot(permissions.LoadOptions{})
 		},
-		ProbeRuntime: func(string) (string, string) {
+		ProbeRuntime: func(action string) (string, string) {
 			if agentName == "superwagie" {
 				return "ready", "superwagie local HTTP service"
 			}
+			if action == "recover" && agentName == "ops" {
+				if installed, err := ensureOpencodeInstalled(logf); err == nil {
+					execPath = installed.Path
+				}
+			}
 			if info, err := os.Stat(execPath); err == nil && !info.IsDir() {
+				if action == "recover" {
+					return "ready", "runtime ready"
+				}
 				return "ready", "runtime binary present"
 			}
-			return "not_found", "runtime binary not found"
+			return "not_found", "agent runtime not found on PATH"
 		},
 		Logf: logf,
 	})
