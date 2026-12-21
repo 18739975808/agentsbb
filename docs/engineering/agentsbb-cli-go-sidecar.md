@@ -20,6 +20,21 @@
 - server/cmd/agentsbb
   - Go CLI 入口骨架（cobra），先提供 version 与 doctor（检查 sidecar 就绪/ping）。
 
+## 第二步进展
+
+- 已迁移设备状态目录：~/.agentsbb（首次运行从 ~/.clawmessenger 迁移，保留
+  AGENTSBB_HOME / CLAWMESSENGER_HOME 覆盖与 machine_id / credentials.json 兼容）。
+- 已迁移配对与凭据 HTTP 客户端：注册 /api/ai/register、领取
+  /api/claw/pairing/{ticket}/claim、刷新 /api/claw/refresh-token/{nodeId}、设备码
+  配对 /api/claw/pairing/device（创建+轮询）。
+- Go CLI 新增命令：register、pair（手动 --ticket 与浏览器设备码授权流程）、login、
+  agents（25 种已知 Agent CLI 探测，含 Windows 候选目录）。原 doctor/version 保留。
+- 已补 Go 单测覆盖 state/api/agents/rongcloudbridge，全部通过。
+- 旧 Go CLI 合并待处理同名命令语义：agent（旧=工作区智能体管理 / 新=按账号启停）、
+  login（旧=登录工作区 / 新=刷新设备 IM token）、daemon（旧=工作区任务守护进程 /
+  新=设备 supervisor）、update（旧=multica 更新 / 新=agentsbb 自更新）。确定映射
+  后再将旧 CLI 拆为可复用包并接入同一 root。
+
 ## 后续阶段
 
 1. 合并旧 Go CLI 命令（server/cmd/multica）：共用 root cobra，保留旧命令/别名，

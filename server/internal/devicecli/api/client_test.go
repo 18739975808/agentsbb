@@ -1,0 +1,87 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
+
+func TestRegisterClaimRefreshAndDevicePairing(t *testing.T) {
+	var sawRegister map[string]interface{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/ai/register":
+			_ = json.NewDecoder(r.Body).Decode(&sawRegister)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"node_id": "node-9", "token": "tok-9", "device_credential_ticket": "cred-9", "binding_version": 2,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/claw/pairing/pt_1/claim":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"device_credential_id": "cred-9", "device_secret": "sec-9", "node_id": "node-9",
+				"session": map[string]interface{}{"status": "claimed", "ticket": "pt_1"},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/claw/refresh-token/node-9":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"token": "tok-new"})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/claw/pairing/device":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"data": map[string]interface{}{
+				"ticket": "pt_dev", "user_code": "ABC123", "verify_url": "https://example.test/pair",
+				"expires_at": "2026-12-18T23:59:59Z", "interval_seconds": 3,
+			}})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/claw/pairing/device/pt_dev":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"data": map[string]interface{}{
+				"status": "claimed", "expires_at": "2026-12-18T23:59:59Z",
+				"bound_agents": []map[string]interface{}{{"agent": "claude", "node_id": "node-9"}},
+			}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	client := New(srv.URL + "/")
+	reg, err := client.Register(ctx, RegisterParams{
+		Name: "machine claude", AIType: "claude", MacAddress: "1234567890",
+		PairingTicket: "pt_1", Agents: []string{"claude"},
+	})
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	if reg.NodeID != "node-9" || reg.Token != "tok-9" || reg.BindingVersion != 2 {
+		t.Fatalf("unexpected register result: %+v", reg)
+	}
+	if sawRegister["pairing_ticket"] != "pt_1" || sawRegister["node_type"] != "ai" {
+		t.Fatalf("unexpected register body: %+v", sawRegister)
+	}
+	claim, err := client.ClaimPairing(ctx, "pt_1", "", "idem-1")
+	if err != nil || claim.NodeID != "node-9" || claim.DeviceSecret != "sec-9" || claim.SessionStatus != "claimed" {
+		t.Fatalf("claim = %+v, %v", claim, err)
+	}
+	token, err := client.RefreshToken(ctx, "node-9")
+	if err != nil || token != "tok-new" {
+		t.Fatalf("refresh = %q, %v", token, err)
+	}
+	session, err := client.StartDevicePairing(ctx, "1234567890", "host", "linux", []string{"claude"})
+	if err != nil || session.Ticket != "pt_dev" || session.UserCode != "ABC123" || session.IntervalSeconds != 3 {
+		t.Fatalf("start pairing = %+v, %v", session, err)
+	}
+	state, err := client.PollDevicePairing(ctx, "pt_dev")
+	if err != nil || state.Status != "claimed" || len(state.BoundAgents) != 1 || state.BoundAgents[0].Agent != "claude" {
+		t.Fatalf("poll pairing = %+v, %v", state, err)
+	}
+}
+
+func TestHTTPErrorIncludesServerMessage(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusConflict)
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"code": 409, "message": "ticket already claimed"})
+	}))
+	defer srv.Close()
+	_, err := New(srv.URL).RefreshToken(context.Background(), "node-9")
+	if err == nil || err.Error() != "POST /api/claw/refresh-token/node-9: HTTP 409: ticket already claimed" {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}

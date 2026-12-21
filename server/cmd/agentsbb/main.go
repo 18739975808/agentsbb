@@ -8,18 +8,50 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
+	"runtime"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/multica-ai/multica/server/internal/devicecli/agents"
+	deviceapi "github.com/multica-ai/multica/server/internal/devicecli/api"
 	"github.com/multica-ai/multica/server/internal/devicecli/rongcloudbridge"
+	"github.com/multica-ai/multica/server/internal/devicecli/state"
 )
 
 var version = "dev"
 
+func normalizeServer(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return state.DefaultServer
+	}
+	return strings.TrimRight(strings.TrimSpace(raw), "/")
+}
+
+func platformName() string {
+	switch runtime.GOOS {
+	case "windows":
+		return "win32"
+	case "darwin":
+		return "darwin"
+	default:
+		return runtime.GOOS
+	}
+}
+
+func pairIdempotencyKey(ticket, machineID string) string {
+	sum := sha256.Sum256([]byte(ticket + ":" + machineID))
+	return "idem-" + hex.EncodeToString(sum[:])[:24]
+}
+
 func main() {
+	state.EnsureStateHome()
+
 	root := &cobra.Command{
 		Use:           "agentsbb",
 		Short:         "AgentsBB CLI — multi-agent roundtable device runtime",
@@ -58,8 +90,257 @@ func main() {
 	}
 	root.AddCommand(doctor)
 
+	register := &cobra.Command{
+		Use:           "register",
+		Short:         "Register this device as a RongCloud AI node",
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			name, _ := cmd.Flags().GetString("name")
+			aiType, _ := cmd.Flags().GetString("ai-type")
+			server, _ := cmd.Flags().GetString("server")
+			ticket, _ := cmd.Flags().GetString("pairing-ticket")
+			machineID := state.MachineID("")
+			client := deviceapi.New(normalizeServer(server))
+			result, err := client.Register(cmd.Context(), deviceapi.RegisterParams{
+				Name:          name,
+				AIType:        aiType,
+				NodeType:      "ai",
+				MacAddress:    machineID,
+				PairingTicket: ticket,
+			})
+			if err != nil {
+				if strings.Contains(err.Error(), "attribution") {
+					return fmt.Errorf("%w\nhint: provide --pairing-ticket (get one from your workspace admin)", err)
+				}
+				return err
+			}
+			ks := state.DefaultKeystore()
+			if err := ks.Save(state.StoredCredentials{
+				NodeID:       result.NodeID,
+				Token:        result.Token,
+				CredentialID: result.DeviceCredentialTicket,
+				ServerURL:    normalizeServer(server),
+			}); err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "registered %s\n", result.NodeID)
+			return nil
+		},
+	}
+	register.Flags().String("name", "", "node display name")
+	register.Flags().String("ai-type", "", "agent platform (claude, codex, opencode, ...)")
+	register.Flags().String("server", "", "AgentsBB server base URL")
+	register.Flags().String("pairing-ticket", "", "attribute the node to a workspace via pairing ticket")
+	_ = register.MarkFlagRequired("name")
+	_ = register.MarkFlagRequired("ai-type")
+	_ = register.MarkFlagRequired("server")
+	root.AddCommand(register)
+
+	pair := &cobra.Command{
+		Use:           "pair",
+		Short:         "Pair this device (browser authorization by default; --ticket for manual ticket flow)",
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ticket, _ := cmd.Flags().GetString("ticket")
+			server, _ := cmd.Flags().GetString("server")
+			name, _ := cmd.Flags().GetString("name")
+			aiType, _ := cmd.Flags().GetString("ai-type")
+			noStart, _ := cmd.Flags().GetBool("no-start")
+			server = normalizeServer(server)
+			client := deviceapi.New(server)
+			machineID := state.MachineID("")
+			found := agents.Discover(nil)
+			agentNames := make([]string, 0, len(found))
+			for _, item := range found {
+				agentNames = append(agentNames, item.Name)
+			}
+			displayName := name
+			if displayName == "" {
+				hostname, _ := os.Hostname()
+				if hostname == "" {
+					hostname = "unknown"
+				}
+				displayName = hostname + " " + aiType
+			}
+			ks := state.DefaultKeystore()
+			registerAndClaim := func(ticket string) (string, error) {
+				reg, err := client.Register(cmd.Context(), deviceapi.RegisterParams{
+					Name:          displayName,
+					AIType:        aiType,
+					NodeType:      "ai",
+					MacAddress:    machineID,
+					PairingTicket: ticket,
+					Agents:        agentNames,
+				})
+				if err != nil {
+					if strings.Contains(err.Error(), "attribution") {
+						return "", fmt.Errorf("%w\nhint: provide --pairing-ticket (get one from your workspace admin)", err)
+					}
+					return "", err
+				}
+				if err := ks.Save(state.StoredCredentials{
+					NodeID:       reg.NodeID,
+					Token:        reg.Token,
+					CredentialID: reg.DeviceCredentialTicket,
+					ServerURL:    server,
+				}); err != nil {
+					return "", err
+				}
+				fmt.Fprintf(cmd.OutOrStdout(), "registered %s\n", reg.NodeID)
+				claim, err := client.ClaimPairing(cmd.Context(), ticket, "", pairIdempotencyKey(ticket, machineID))
+				if err != nil {
+					return "", err
+				}
+				if claim.SessionStatus == "claimed" && claim.DeviceSecret == "" {
+					return "", fmt.Errorf("ticket already claimed by another device")
+				}
+				if err := ks.Save(state.StoredCredentials{
+					NodeID:       claim.NodeID,
+					Token:        "",
+					CredentialID: claim.DeviceCredentialID,
+					DeviceSecret: claim.DeviceSecret,
+					ServerURL:    server,
+				}); err != nil {
+					return "", err
+				}
+				return claim.NodeID, nil
+			}
+
+			if ticket != "" {
+				nodeID, err := registerAndClaim(ticket)
+				if err != nil {
+					return err
+				}
+				fmt.Fprintf(cmd.OutOrStdout(), "paired as %s\n", nodeID)
+				return nil
+			}
+
+			device, err := client.StartDevicePairing(cmd.Context(), machineID, hostnameOrUnknown(), platformName(), agentNames)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintln(cmd.OutOrStdout())
+			fmt.Fprintln(cmd.OutOrStdout(), "请在浏览器打开以下链接，完成这台设备的接入授权：")
+			fmt.Fprintln(cmd.OutOrStdout())
+			fmt.Fprintf(cmd.OutOrStdout(), "  %s\n", device.VerifyURL)
+			fmt.Fprintln(cmd.OutOrStdout())
+			fmt.Fprintf(cmd.OutOrStdout(), "如果页面要求输入配对码，请输入：%s\n", device.UserCode)
+			fmt.Fprintln(cmd.OutOrStdout(), "（链接 15 分钟内有效，等待授权中…）")
+			fmt.Fprintln(cmd.OutOrStdout())
+			nodeID, err := registerAndClaim(device.Ticket)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "paired as %s\n", nodeID)
+
+			deadline := time.Now().Add(15 * time.Minute)
+			if parsed, err := time.Parse(time.RFC3339, device.ExpiresAt); err == nil {
+				deadline = parsed
+			}
+			interval := time.Duration(device.IntervalSeconds) * time.Second
+			if interval <= 0 {
+				interval = 2 * time.Second
+			}
+			var bound []deviceapi.BoundAgent
+			for {
+				stateInfo, err := client.PollDevicePairing(cmd.Context(), device.Ticket)
+				if err != nil {
+					return err
+				}
+				if len(stateInfo.BoundAgents) > 0 {
+					bound = stateInfo.BoundAgents
+					break
+				}
+				if stateInfo.Status == "expired" || stateInfo.Status == "cancelled" {
+					return fmt.Errorf("授权已过期或被拒绝，请重新运行 agentsbb pair")
+				}
+				if time.Now().After(deadline) {
+					return fmt.Errorf("授权已过期，请重新运行 agentsbb pair")
+				}
+				select {
+				case <-cmd.Context().Done():
+					return cmd.Context().Err()
+				case <-time.After(interval):
+				}
+			}
+			names := make([]string, 0, len(bound))
+			for _, item := range bound {
+				names = append(names, item.Agent)
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "授权完成，已接入：%s\n", strings.Join(names, ", "))
+			if !noStart {
+				fmt.Fprintln(cmd.ErrOrStderr(), "note: background supervisor auto-start will be enabled after the Go run/start migration")
+			}
+			return nil
+		},
+	}
+	pair.Flags().String("ticket", "", "manual pairing ticket (pt_...) instead of browser authorization")
+	pair.Flags().String("server", state.DefaultServer, "AgentsBB server base URL")
+	pair.Flags().String("name", "", "node display name")
+	pair.Flags().String("ai-type", "opencode", "agent platform (claude, codex, opencode, ...)")
+	pair.Flags().Bool("no-start", false, "do not start the background supervisor after authorization")
+	root.AddCommand(pair)
+
+	login := &cobra.Command{
+		Use:           "login",
+		Short:         "Refresh the IM token for the stored node",
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ks := state.DefaultKeystore()
+			creds, err := ks.Load()
+			if err != nil {
+				return err
+			}
+			if creds == nil {
+				return fmt.Errorf("no credentials; run agentsbb register or pair first")
+			}
+			client := deviceapi.New(normalizeServer(creds.ServerURL))
+			token, err := client.RefreshToken(cmd.Context(), creds.NodeID)
+			if err != nil {
+				return err
+			}
+			creds.Token = token
+			if err := ks.Save(*creds); err != nil {
+				return err
+			}
+			fmt.Fprintln(cmd.OutOrStdout(), "token refreshed")
+			return nil
+		},
+	}
+	root.AddCommand(login)
+
+	listAgents := &cobra.Command{
+		Use:           "agents",
+		Short:         "List agent CLIs discoverable on this machine's PATH",
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			found := agents.Discover(nil)
+			if len(found) == 0 {
+				fmt.Fprintln(cmd.OutOrStdout(), "no agent CLIs found on PATH")
+				return nil
+			}
+			for _, item := range found {
+				fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s\n", item.Name, item.Path)
+			}
+			return nil
+		},
+	}
+	root.AddCommand(listAgents)
+
 	if err := root.Execute(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+func hostnameOrUnknown() string {
+	hostname, err := os.Hostname()
+	if err != nil || hostname == "" {
+		return "unknown"
+	}
+	return hostname
 }
