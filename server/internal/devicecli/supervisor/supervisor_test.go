@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -13,6 +15,7 @@ import (
 
 	"github.com/multica-ai/multica/server/internal/devicecli/agents"
 	deviceapi "github.com/multica-ai/multica/server/internal/devicecli/api"
+	"github.com/multica-ai/multica/server/internal/devicecli/permissions"
 )
 
 type safeBuffer struct {
@@ -97,7 +100,10 @@ func (f *fakeAPI) FetchDeviceControl(_ context.Context, _, _, _ string, report d
 		return deviceapi.DeviceControlSnapshot{}, f.pollErr
 	}
 	return deviceapi.DeviceControlSnapshot{
-		Agents: append([]deviceapi.AgentControlState(nil), f.snapshot.Agents...),
+		Agents:             append([]deviceapi.AgentControlState(nil), f.snapshot.Agents...),
+		OwnerUserID:        f.snapshot.OwnerUserID,
+		OwnerUserIDPresent: f.snapshot.OwnerUserIDPresent,
+		Upgrade:            f.snapshot.Upgrade,
 	}, nil
 }
 
@@ -105,7 +111,10 @@ func (f *fakeAPI) setSnapshot(snapshot deviceapi.DeviceControlSnapshot) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.snapshot = deviceapi.DeviceControlSnapshot{
-		Agents: append([]deviceapi.AgentControlState(nil), snapshot.Agents...),
+		Agents:             append([]deviceapi.AgentControlState(nil), snapshot.Agents...),
+		OwnerUserID:        snapshot.OwnerUserID,
+		OwnerUserIDPresent: snapshot.OwnerUserIDPresent,
+		Upgrade:            snapshot.Upgrade,
 	}
 }
 
@@ -206,7 +215,8 @@ func newHarness(t *testing.T, nodes []deviceapi.AgentCredential, snapshot device
 	opts := Options{
 		NodeID: "node_machine", CredentialID: "cred_machine", DeviceSecret: "secret_machine",
 		ServerURL: "https://srv.test", Version: "1.3.70", Platform: "linux-x64", Hostname: "host-a",
-		InstallDir: "/opt/agentsbb", API: api, Spawn: spawner.spawn,
+		InstallDir: "/opt/agentsbb", PermissionSnapshotPath: filepath.Join(t.TempDir(), "agent-permissions.json"),
+		API: api, Spawn: spawner.spawn,
 		Discover:             func() []agents.AgentInfo { return discovered },
 		PollInterval:         10 * time.Millisecond,
 		Stdout:               stdout,
@@ -628,3 +638,65 @@ func TestRunErrorsWithoutBoundOrAvailableAgents(t *testing.T) {
 		t.Fatalf("missing CLI error = %v", err)
 	}
 }
+
+func TestRunPersistsAndMergesPermissionSnapshot(t *testing.T) {
+	allowPrivate := false
+	allowFs := false
+	nodes := []deviceapi.AgentCredential{
+		{Agent: "claude", NodeID: "node-1", CredentialID: "cred_machine", DeviceSecret: "secret_machine"},
+	}
+	snapshot := deviceapi.DeviceControlSnapshot{
+		OwnerUserID: "owner-1", OwnerUserIDPresent: true,
+		Agents: []deviceapi.AgentControlState{{
+			Agent: "claude", NodeID: "node-1", DesiredState: "running", Version: 1,
+			AllowPrivate: &allowPrivate, AllowFs: &allowFs, BehaviorPrompt: "规则",
+		}},
+	}
+	started := make(chan []string, 1)
+	stopped := make(chan struct{}, 1)
+	h := newHarness(t, nodes, snapshot, func(opts *Options) {
+		opts.OnStarted = func(keys []string) { started <- keys }
+		opts.OnStopped = func() { stopped <- struct{}{} }
+	})
+	h.started, h.stopped = started, stopped
+	defer h.stop()
+	h.start()
+	path := h.sup.opts.PermissionSnapshotPath
+	readSnapshot := func() *permissions.Snapshot {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil
+		}
+		return permissions.ParseFile(string(data), 0)
+	}
+	waitFor(t, time.Second, "initial permission snapshot", func() bool {
+		snap := readSnapshot()
+		if snap == nil || snap.OwnerUserID != "owner-1" || len(snap.Agents) != 1 {
+			return false
+		}
+		entry := snap.Agents[0]
+		return entry.AllowPrivate != nil && !*entry.AllowPrivate && entry.AllowFs != nil && !*entry.AllowFs &&
+			entry.BehaviorPrompt == "规则"
+	})
+
+	// A later poll omitting allowFs keeps the prior false value while updating
+	// allowPrivate and behaviorPrompt.
+	h.api.setSnapshot(deviceapi.DeviceControlSnapshot{
+		OwnerUserID: "", OwnerUserIDPresent: true,
+		Agents: []deviceapi.AgentControlState{{
+			Agent: "claude", NodeID: "node-1", DesiredState: "running", Version: 2,
+			AllowPrivate: boolRef(true),
+		}},
+	})
+	waitFor(t, time.Second, "merged permission snapshot", func() bool {
+		snap := readSnapshot()
+		if snap == nil || len(snap.Agents) != 1 {
+			return false
+		}
+		entry := snap.Agents[0]
+		return snap.OwnerUserID == "" && entry.AllowPrivate != nil && *entry.AllowPrivate &&
+			entry.AllowFs != nil && !*entry.AllowFs && entry.Version == 2
+	})
+}
+
+func boolRef(v bool) *bool { return &v }

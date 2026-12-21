@@ -16,6 +16,7 @@ import (
 
 	"github.com/multica-ai/multica/server/internal/devicecli/agents"
 	deviceapi "github.com/multica-ai/multica/server/internal/devicecli/api"
+	"github.com/multica-ai/multica/server/internal/devicecli/permissions"
 	"github.com/multica-ai/multica/server/internal/devicecli/state"
 )
 
@@ -61,23 +62,24 @@ type ChildSpec struct {
 type SpawnFunc func(ctx context.Context, spec ChildSpec) (Child, error)
 
 type Options struct {
-	NodeID       string
-	CredentialID string
-	DeviceSecret string
-	ServerURL    string
-	Version      string
-	Platform     string
-	Hostname     string
-	InstallDir   string
-	Model        string
-	API          API
-	Spawn        SpawnFunc
-	Discover     func() []agents.AgentInfo
-	PollInterval time.Duration
-	Stdout       io.Writer
-	Stderr       io.Writer
-	OnStarted    func(agentKeys []string)
-	OnStopped    func()
+	NodeID                 string
+	CredentialID           string
+	DeviceSecret           string
+	ServerURL              string
+	Version                string
+	Platform               string
+	Hostname               string
+	InstallDir             string
+	PermissionSnapshotPath string
+	Model                  string
+	API                    API
+	Spawn                  SpawnFunc
+	Discover               func() []agents.AgentInfo
+	PollInterval           time.Duration
+	Stdout                 io.Writer
+	Stderr                 io.Writer
+	OnStarted              func(agentKeys []string)
+	OnStopped              func()
 
 	// Test hooks; zero values fall back to the package constants above.
 	restartBaseDelay     time.Duration
@@ -105,14 +107,15 @@ type managedAgent struct {
 }
 
 type Supervisor struct {
-	opts     Options
-	mu       sync.Mutex
-	agents   map[string]*managedAgent
-	order    []string
-	bound    []string
-	wg       sync.WaitGroup
-	stopping bool
-	stopOnce sync.Once
+	opts                Options
+	mu                  sync.Mutex
+	agents              map[string]*managedAgent
+	order               []string
+	bound               []string
+	wg                  sync.WaitGroup
+	stopping            bool
+	stopOnce            sync.Once
+	permissionSignature string
 }
 
 func New(opts Options) *Supervisor {
@@ -242,6 +245,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	}
 	initialDesired := map[string]controlIntent{}
 	if controlErr == nil {
+		s.applyPermissionSnapshot(initialSnapshot)
 		initialDesired = controlIntents(initialSnapshot)
 	}
 
@@ -440,12 +444,28 @@ func (s *Supervisor) pollOnce(ctx context.Context) {
 		s.logf("supervisor: control poll failed: %v\n", err)
 		return
 	}
+	s.applyPermissionSnapshot(snapshot)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.stopping {
 		return
 	}
 	s.applyControlStatesLocked(controlIntents(snapshot))
+}
+
+func (s *Supervisor) applyPermissionSnapshot(control deviceapi.DeviceControlSnapshot) {
+	next := permissions.FromControl(control, time.Now().UnixMilli())
+	previous := permissions.LoadSnapshot(permissions.LoadOptions{Path: s.opts.PermissionSnapshotPath})
+	merged := permissions.MergeSnapshot(previous, *next)
+	signature := permissions.Signature(&merged)
+	if signature == s.permissionSignature {
+		return
+	}
+	if _, err := permissions.WriteSnapshot(merged, s.opts.PermissionSnapshotPath); err != nil {
+		s.logf("supervisor: permission snapshot write failed: %v\n", err)
+		return
+	}
+	s.permissionSignature = signature
 }
 
 func (s *Supervisor) applyControlStatesLocked(desired map[string]controlIntent) {

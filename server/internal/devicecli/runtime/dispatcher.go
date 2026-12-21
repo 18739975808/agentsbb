@@ -17,6 +17,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/devicecli/agentrun"
 	"github.com/multica-ai/multica/server/internal/devicecli/chatstream"
 	"github.com/multica-ai/multica/server/internal/devicecli/opsscope"
+	"github.com/multica-ai/multica/server/internal/devicecli/permissions"
 	"github.com/multica-ai/multica/server/internal/devicecli/protocol"
 	"github.com/multica-ai/multica/server/internal/devicecli/stores"
 )
@@ -35,24 +36,26 @@ type DispatcherDeps struct {
 	Send       func(ctx context.Context, toUserID, objectName, content string) error
 	SendStream func(ctx context.Context, conversationType int, conversationID, objectName, content string) error
 
-	SelfUserID        string
-	NodeID            string
-	AgentName         string
-	AgentIdentity     string
-	ExecPath          string
-	Cwd               string
-	RunModel          string
-	MachineOps        bool
-	OpsBoundAgents    []string
-	UserModels        stores.UserModelStore
-	AgentSessions     stores.AgentSessionStore
-	AgentDefaultModel stores.AgentDefaultModelStore
-	AnsweredTurns     *stores.AnsweredTurnStore
-	Runner            TurnExecutor
-	ProbeRuntime      func(action string) (code string, message string)
-	LoadModelCatalog  func(ctx context.Context, force bool) (defaultModel interface{}, providers []interface{}, err error)
-	Now               func() time.Time
-	Logf              func(format string, args ...interface{})
+	SelfUserID         string
+	NodeID             string
+	AgentName          string
+	AgentIdentity      string
+	ExecPath           string
+	Cwd                string
+	RunModel           string
+	MachineOps         bool
+	OpsBoundAgents     []string
+	UserModels         stores.UserModelStore
+	AgentSessions      stores.AgentSessionStore
+	AgentDefaultModel  stores.AgentDefaultModelStore
+	AnsweredTurns      *stores.AnsweredTurnStore
+	Runner             TurnExecutor
+	ProbeRuntime       func(action string) (code string, message string)
+	LoadModelCatalog   func(ctx context.Context, force bool) (defaultModel interface{}, providers []interface{}, err error)
+	PermissionNodeID   string
+	PermissionSnapshot func() *permissions.Snapshot
+	Now                func() time.Time
+	Logf               func(format string, args ...interface{})
 }
 
 type activeStream struct {
@@ -66,9 +69,11 @@ type activeStream struct {
 }
 
 type Dispatcher struct {
-	deps          DispatcherDeps
-	mu            sync.Mutex
-	activeStreams map[string]*activeStream
+	deps                 DispatcherDeps
+	mu                   sync.Mutex
+	activeStreams        map[string]*activeStream
+	gateNoticeLastSentAt map[string]int64
+	loggedGateReasons    map[string]bool
 }
 
 func NewDispatcher(deps DispatcherDeps) *Dispatcher {
@@ -81,7 +86,10 @@ func NewDispatcher(deps DispatcherDeps) *Dispatcher {
 	if deps.Runner == nil {
 		deps.Runner = AgentTurnExecutor{}
 	}
-	return &Dispatcher{deps: deps, activeStreams: map[string]*activeStream{}}
+	return &Dispatcher{
+		deps: deps, activeStreams: map[string]*activeStream{},
+		gateNoticeLastSentAt: map[string]int64{}, loggedGateReasons: map[string]bool{},
+	}
 }
 
 func (d *Dispatcher) logf(format string, args ...interface{}) {
@@ -166,6 +174,15 @@ func (d *Dispatcher) handleText(ctx context.Context, msg InboundIMMessage) error
 	text := parsed.Content
 	entryAgent := parsed.OpsAgent
 	privateSessionKey := PrivateSessionKey(msg.FromUserID, entryAgent)
+	snapshot := d.permissionSnapshot()
+	decision := permissions.DecidePrivateChat(snapshot, msg.FromUserID, d.deps.PermissionNodeID, d.deps.AgentName)
+	d.logPrivateGate(decision.Reason, msg.FromUserID)
+	if !decision.Allow {
+		d.sendGateRejectNotice(ctx, decision.Reason, msg.FromUserID)
+		return nil
+	}
+	behaviorPrompt := permissions.BehaviorPromptFor(snapshot, d.deps.PermissionNodeID, d.deps.AgentName)
+	fsGate := permissions.FsRestrictionFor(snapshot, d.agentIdentity())
 
 	if command := ParseUseModelCommand(text); command != nil {
 		return d.handleUseModel(ctx, msg.FromUserID, command)
@@ -203,10 +220,94 @@ func (d *Dispatcher) handleText(ctx context.Context, msg InboundIMMessage) error
 		model:            d.effectiveModel(explicitModel),
 		sessionKey:       privateSessionKey,
 		opsAgent:         entryAgent,
+		fsRestricted:     fsGate.Restricted,
+		behaviorPrompt:   behaviorPrompt,
 		fallback: func(out string) error {
 			return d.send(ctx, msg.FromUserID, "RC:TxtMsg", marshalTextEnvelope(out, entryAgent))
 		},
 	})
+}
+
+func (d *Dispatcher) permissionSnapshot() *permissions.Snapshot {
+	if d.deps.PermissionSnapshot == nil {
+		return nil
+	}
+	return d.deps.PermissionSnapshot()
+}
+
+func (d *Dispatcher) agentIdentity() string {
+	if d.deps.AgentIdentity != "" {
+		return d.deps.AgentIdentity
+	}
+	return d.deps.AgentName
+}
+
+func (d *Dispatcher) logPrivateGate(reason, fromUserID string) {
+	node := d.deps.PermissionNodeID
+	if node == "" {
+		node = d.deps.AgentName
+	}
+	switch reason {
+	case permissions.GateUnrestricted:
+		return
+	case permissions.GateNoSnapshot:
+		d.logf("im in: 私聊闸门无权限快照，降级放行（fail-open，不是 allowPrivate=true） from=%s node=%s", fromUserID, node)
+	case permissions.GateEmptyAgents:
+		d.logf("im in: 权限快照为空表，私聊闸门降级放行（empty-agents） from=%s node=%s", fromUserID, node)
+	case permissions.GateDeniedStranger:
+		d.logf("im in: private chat dropped (allowPrivate=false, denied-stranger) from=%s node=%s", fromUserID, node)
+	case permissions.GatePeerAgent:
+		d.logf("im in: private chat dropped (peer-agent, 对方是另一个 agent 节点，不自动续轮) from=%s node=%s", fromUserID, node)
+	case permissions.GateNoAgentEntry:
+		d.logf("im in: private chat dropped (no-agent-entry) from=%s node=%s", fromUserID, node)
+	case permissions.GateUnclaimedOpen, permissions.GateOwner:
+		d.mu.Lock()
+		seen := d.loggedGateReasons[reason]
+		if !seen {
+			d.loggedGateReasons[reason] = true
+		}
+		d.mu.Unlock()
+		if seen {
+			return
+		}
+		if reason == permissions.GateUnclaimedOpen {
+			d.logf("未认领设备，私聊闸门降级放行：allowPrivate=false 但 ownerUserId 为空（from=%s）", fromUserID)
+		} else {
+			d.logf("im in: private chat allowed for device owner (from=%s)", fromUserID)
+		}
+	}
+}
+
+func (d *Dispatcher) sendGateRejectNotice(ctx context.Context, reason, fromUserID string) {
+	if reason != permissions.GateNoAgentEntry && reason != permissions.GateDeniedStranger {
+		return
+	}
+	now := d.deps.Now().UnixMilli()
+	d.mu.Lock()
+	last := d.gateNoticeLastSentAt[fromUserID]
+	if last != 0 && now >= last && now-last < 60_000 {
+		d.mu.Unlock()
+		return
+	}
+	if len(d.gateNoticeLastSentAt) >= 256 {
+		d.gateNoticeLastSentAt = map[string]int64{}
+	}
+	d.gateNoticeLastSentAt[fromUserID] = now
+	d.mu.Unlock()
+	agent := d.deps.AgentName
+	if agent == "" {
+		agent = d.deps.PermissionNodeID
+	}
+	if agent == "" {
+		agent = "agent"
+	}
+	notice := "（" + agent + " 本轮无法响应：管理员未开放该节点的私聊权限）"
+	if reason == permissions.GateNoAgentEntry {
+		notice = "（" + agent + " 本轮无法响应：本节点未获得私聊授权，请在管理后台检查权限配置）"
+	}
+	if err := d.send(ctx, fromUserID, "RC:TxtMsg", marshalTextEnvelope(notice, "")); err != nil {
+		d.logf("private gate notice send failed: %v", err)
+	}
 }
 
 func (d *Dispatcher) resolveUserModel(userID, fallback string) string {
@@ -420,6 +521,7 @@ func (d *Dispatcher) handleCommand(ctx context.Context, msg InboundIMMessage) er
 		}
 	}
 	explicitModel := d.resolveUserModel(requesterID, stringParam(params, "model"))
+	fsGate := permissions.FsRestrictionFor(d.permissionSnapshot(), d.agentIdentity())
 	return d.runStreamedTurn(ctx, streamTurnRequest{
 		conversationType: convType,
 		conversationID:   replyTo,
@@ -430,6 +532,7 @@ func (d *Dispatcher) handleCommand(ctx context.Context, msg InboundIMMessage) er
 		sessionKey:       TurnSessionKey(venue, replyTo),
 		heartbeat:        TurnNeedsHeartbeat(venue),
 		yourTurnFrom:     msg.FromUserID,
+		fsRestricted:     fsGate.Restricted,
 		fallback: func(out string) error {
 			result, _ := protocol.EncodeCommandResult(cmd.RequestID, protocol.ResultKindText, map[string]interface{}{"content": out})
 			return d.send(ctx, replyTo, "command", result)
@@ -561,6 +664,8 @@ type streamTurnRequest struct {
 	opsAgent         string
 	heartbeat        bool
 	yourTurnFrom     string
+	fsRestricted     bool
+	behaviorPrompt   string
 	fallback         func(out string) error
 	onError          func(errMsg string) error
 }
@@ -666,7 +771,7 @@ func (d *Dispatcher) runStreamedTurn(ctx context.Context, req streamTurnRequest)
 			return d.deps.Runner.Run(turnCtx, agentrun.TurnOptions{
 				ExecPath: d.deps.ExecPath, AgentName: d.deps.AgentName, AgentIdentity: d.deps.AgentIdentity,
 				Prompt: req.prompt, Model: req.model, SessionKey: req.sessionKey, ResumeSessionID: resumeID,
-				Cwd: d.deps.Cwd,
+				Cwd: d.deps.Cwd, FsRestricted: req.fsRestricted, BehaviorPrompt: req.behaviorPrompt,
 			})
 		})
 		if err != nil {
@@ -750,7 +855,7 @@ func (d *Dispatcher) runStreamedTurn(ctx context.Context, req streamTurnRequest)
 			return d.deps.Runner.Run(turnCtx, agentrun.TurnOptions{
 				ExecPath: d.deps.ExecPath, AgentName: d.deps.AgentName, AgentIdentity: d.deps.AgentIdentity,
 				Prompt: currentPrompt, Model: req.model, SessionKey: req.sessionKey, ResumeSessionID: resumeID,
-				Cwd:              d.deps.Cwd,
+				Cwd: d.deps.Cwd, FsRestricted: req.fsRestricted, BehaviorPrompt: req.behaviorPrompt,
 				OnChunk:          func(delta string) { sendDelta(delta, "", nil) },
 				OnReasoningChunk: func(chunk string) { sendDelta("", chunk, nil) },
 				OnActivity:       func(steps []activity.Step) { sendDelta("", "", steps) },

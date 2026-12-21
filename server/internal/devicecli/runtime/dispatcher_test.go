@@ -10,6 +10,7 @@ import (
 
 	"github.com/multica-ai/multica/server/internal/devicecli/activity"
 	"github.com/multica-ai/multica/server/internal/devicecli/agentrun"
+	"github.com/multica-ai/multica/server/internal/devicecli/permissions"
 	"github.com/multica-ai/multica/server/internal/devicecli/protocol"
 	"github.com/multica-ai/multica/server/internal/devicecli/stores"
 )
@@ -439,5 +440,71 @@ func TestDispatcherAutoContinuation(t *testing.T) {
 	}
 	if frames[len(frames)-1]["status"] != "completed" || frames[len(frames)-1]["text"] != "续完" {
 		t.Fatalf("final frame = %+v", frames[len(frames)-1])
+	}
+}
+
+func TestDispatcherPrivateGateAndFsRestriction(t *testing.T) {
+	h := newDispatcherHarness(t)
+	h.runner.fn = func(_ context.Context, _ agentrun.TurnOptions) (string, error) { return "OK", nil }
+	allowPrivate := false
+	allowFs := false
+	snapshot := &permissions.Snapshot{
+		OwnerUserID: "owner-1", OwnerUserIDPresent: true,
+		Agents: []permissions.AgentPermissionEntry{{
+			Agent: "claude", NodeID: "node-1", AllowPrivate: &allowPrivate,
+			AllowFs: &allowFs, BehaviorPrompt: " 行为规则 ", Version: 1,
+		}},
+	}
+	h.dispatch.deps.PermissionNodeID = "node-1"
+	h.dispatch.deps.AgentIdentity = "claude"
+	h.dispatch.deps.PermissionSnapshot = func() *permissions.Snapshot { return snapshot }
+
+	stranger := privateTextMessage("uid-stranger", "你好", "")
+	stranger.FromUserID = "stranger-1"
+	stranger.TargetID = "stranger-1"
+	if err := h.dispatch.Handle(context.Background(), stranger); err != nil {
+		t.Fatal(err)
+	}
+	if h.runner.callCount() != 0 {
+		t.Fatal("stranger reached agent")
+	}
+	first := h.lastSent(t)
+	var notice map[string]string
+	_ = json.Unmarshal([]byte(first.Content), &notice)
+	if first.ObjectName != "RC:TxtMsg" || !strings.Contains(notice["content"], "管理员未开放该节点的私聊权限") {
+		t.Fatalf("gate notice = %+v", notice)
+	}
+	sentBefore := len(h.sent())
+	stranger.MessageUID = "uid-stranger-2"
+	if err := h.dispatch.Handle(context.Background(), stranger); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.sent()) != sentBefore {
+		t.Fatal("gate notice was not throttled")
+	}
+
+	owner := privateTextMessage("uid-owner", "你好", "")
+	owner.FromUserID = "owner-1"
+	owner.TargetID = "owner-1"
+	if err := h.dispatch.Handle(context.Background(), owner); err != nil {
+		t.Fatal(err)
+	}
+	if h.runner.callCount() != 1 {
+		t.Fatalf("owner runner calls = %d", h.runner.callCount())
+	}
+	call := h.runner.call(0)
+	if !call.FsRestricted || call.BehaviorPrompt != "行为规则" {
+		t.Fatalf("permission fields not passed: %+v", call)
+	}
+
+	sentBefore = len(h.sent())
+	peer := privateTextMessage("uid-peer", "你好", "")
+	peer.FromUserID = "codex_3300776275"
+	peer.TargetID = "codex_3300776275"
+	if err := h.dispatch.Handle(context.Background(), peer); err != nil {
+		t.Fatal(err)
+	}
+	if h.runner.callCount() != 1 || len(h.sent()) != sentBefore {
+		t.Fatalf("peer agent should be dropped silently: calls=%d sent=%d", h.runner.callCount(), len(h.sent())-sentBefore)
 	}
 }

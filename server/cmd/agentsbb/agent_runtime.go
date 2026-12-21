@@ -15,6 +15,7 @@ import (
 
 	"github.com/multica-ai/multica/server/internal/devicecli/agents"
 	deviceapi "github.com/multica-ai/multica/server/internal/devicecli/api"
+	"github.com/multica-ai/multica/server/internal/devicecli/permissions"
 	"github.com/multica-ai/multica/server/internal/devicecli/rongcloudbridge"
 	devruntime "github.com/multica-ai/multica/server/internal/devicecli/runtime"
 	"github.com/multica-ai/multica/server/internal/devicecli/state"
@@ -192,6 +193,10 @@ func runAgentRuntimeCommand(cmd *cobra.Command, agentName, model, opsSuffix, ops
 		MachineOps: machineOps, OpsBoundAgents: opsBoundAgents,
 		UserModels: userModels, AgentSessions: agentSessions,
 		AgentDefaultModel: deviceModel, AnsweredTurns: answeredTurns,
+		PermissionNodeID: creds.NodeID,
+		PermissionSnapshot: func() *permissions.Snapshot {
+			return permissions.LoadSnapshot(permissions.LoadOptions{})
+		},
 		ProbeRuntime: func(string) (string, string) {
 			if info, err := os.Stat(execPath); err == nil && !info.IsDir() {
 				return "ready", "runtime binary present"

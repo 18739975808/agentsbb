@@ -120,9 +120,10 @@ type DeviceUpgradeIntent struct {
 }
 
 type DeviceControlSnapshot struct {
-	Agents      []AgentControlState
-	OwnerUserID string
-	Upgrade     *DeviceUpgradeIntent
+	Agents               []AgentControlState
+	OwnerUserID          string
+	OwnerUserIDPresent   bool
+	Upgrade              *DeviceUpgradeIntent
 }
 
 type DeviceControlReport struct {
@@ -476,7 +477,8 @@ func (c *Client) FetchDeviceControl(ctx context.Context, nodeID, credentialID, s
 	if err := json.Unmarshal(encoded, &agents); err != nil {
 		return DeviceControlSnapshot{}, fmt.Errorf("POST /api/claw/device/control: decode agents: %w", err)
 	}
-	snapshot := DeviceControlSnapshot{Agents: agents, OwnerUserID: stringField(data, "ownerUserId")}
+	ownerUserID, ownerPresent := data["ownerUserId"].(string)
+	snapshot := DeviceControlSnapshot{Agents: agents, OwnerUserID: ownerUserID, OwnerUserIDPresent: ownerPresent}
 	if upgrade, ok := data["upgrade"].(map[string]interface{}); ok {
 		if _, hasGeneration := upgrade["generation"].(float64); hasGeneration {
 			encoded, err := json.Marshal(upgrade)
