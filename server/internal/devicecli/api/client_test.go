@@ -39,6 +39,22 @@ func TestRegisterClaimRefreshAndDevicePairing(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]interface{}{"data": map[string]interface{}{
 				"agent": "claude", "nodeId": "node-9", "desiredState": "running", "version": 4, "restart": false,
 			}})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/config/rongcloud":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"appKey": "app-key-1"})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/claw/device/nodes":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"data": map[string]interface{}{"nodes": []map[string]interface{}{{
+				"agent": "claude", "nodeId": "claude_123", "rongCloudUser": "claude_rc",
+				"token": "agent-token", "credentialId": "agent-cred", "deviceSecret": "agent-secret",
+			}}}})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/claw/device/control":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"data": map[string]interface{}{
+				"ownerUserId": "owner-1",
+				"agents":      []map[string]interface{}{{"agent": "claude", "nodeId": "claude_123", "desiredState": "running", "version": 2}},
+				"upgrade":     map[string]interface{}{"generation": 7, "targetVersion": "1.4.0", "assetName": "agentsbb-windows-x64.exe", "sha256": "abc", "force": false, "mirrors": []string{"https://example.test/a.exe"}},
+			}})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/claw/device/upgrade/report":
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"code": 409, "message": "stale generation"})
 		default:
 			http.NotFound(w, r)
 		}
@@ -79,6 +95,22 @@ func TestRegisterClaimRefreshAndDevicePairing(t *testing.T) {
 	control, err := client.SetDeviceControl(ctx, "node-9", "cred-9", "sec-9", "claude", "start")
 	if err != nil || control.Agent != "claude" || control.DesiredState != "running" || control.Version != 4 {
 		t.Fatalf("control = %+v, %v", control, err)
+	}
+	appKey, err := client.GetConfig(ctx)
+	if err != nil || appKey != "app-key-1" {
+		t.Fatalf("appKey = %q, %v", appKey, err)
+	}
+	nodes, err := client.FetchDeviceNodes(ctx, "node-9", "cred-9", "sec-9")
+	if err != nil || len(nodes) != 1 || nodes[0].RongCloudUser != "claude_rc" || nodes[0].DeviceSecret != "agent-secret" {
+		t.Fatalf("device nodes = %+v, %v", nodes, err)
+	}
+	snapshot, err := client.FetchDeviceControl(ctx, "node-9", "cred-9", "sec-9", DeviceControlReport{Version: "1.3.0"})
+	if err != nil || snapshot.OwnerUserID != "owner-1" || len(snapshot.Agents) != 1 || snapshot.Upgrade == nil || snapshot.Upgrade.Generation != 7 {
+		t.Fatalf("control snapshot = %+v, %v", snapshot, err)
+	}
+	// A 409 from upgrade report is a normal stale-generation race and must be ignored.
+	if err := client.ReportDeviceUpgrade(ctx, "node-9", "cred-9", "sec-9", DeviceUpgradeReport{Generation: 7, Status: "downloading"}); err != nil {
+		t.Fatalf("upgrade report 409 should be ignored: %v", err)
 	}
 }
 

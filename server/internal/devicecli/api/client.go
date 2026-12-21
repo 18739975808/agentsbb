@@ -78,6 +78,74 @@ type DeviceControlResult struct {
 	Restart      bool
 }
 
+type AgentCredential struct {
+	Agent         string `json:"agent"`
+	NodeID        string `json:"nodeId"`
+	RongCloudUser string `json:"rongCloudUser"`
+	Token         string `json:"token"`
+	CredentialID  string `json:"credentialId"`
+	DeviceSecret  string `json:"deviceSecret"`
+	OpsFor        string `json:"opsFor,omitempty"`
+}
+
+type AgentControlState struct {
+	Agent           string `json:"agent"`
+	NodeID          string `json:"nodeId"`
+	DesiredState    string `json:"desiredState"`
+	Version         int    `json:"version"`
+	AllowPrivate    *bool  `json:"allowPrivate,omitempty"`
+	AllowGroup      *bool  `json:"allowGroup,omitempty"`
+	AllowDiscussion *bool  `json:"allowDiscussion,omitempty"`
+	AllowChatroom   *bool  `json:"allowChatroom,omitempty"`
+	AllowFs         *bool  `json:"allowFs,omitempty"`
+	BehaviorPrompt  string `json:"behaviorPrompt,omitempty"`
+}
+
+type ObservedAgentState struct {
+	Agent      string `json:"agent"`
+	State      string `json:"state"`
+	Version    int    `json:"version"`
+	Error      string `json:"error,omitempty"`
+	CLIPath    string `json:"cliPath,omitempty"`
+	CLIVersion string `json:"cliVersion,omitempty"`
+}
+
+type DeviceUpgradeIntent struct {
+	Generation    int      `json:"generation"`
+	TargetVersion string   `json:"targetVersion"`
+	AssetName     string   `json:"assetName"`
+	SHA256        string   `json:"sha256"`
+	Force         bool     `json:"force"`
+	Mirrors       []string `json:"mirrors"`
+}
+
+type DeviceControlSnapshot struct {
+	Agents      []AgentControlState
+	OwnerUserID string
+	Upgrade     *DeviceUpgradeIntent
+}
+
+type DeviceControlReport struct {
+	Version       string
+	Platform      string
+	Hostname      string
+	InstallDir    string
+	ServiceReady  *bool
+	ServiceDetail string
+	Observed      []ObservedAgentState
+}
+
+type DeviceUpgradeReport struct {
+	Generation       int
+	Status           string
+	ErrorCode        string
+	ErrorDetail      string
+	ReportedVersion  string
+	ReportedPlatform string
+	ReportedHostname string
+	InstallDir       string
+}
+
 func (c *Client) do(ctx context.Context, method, path string, body interface{}) (map[string]interface{}, error) {
 	var reader io.Reader
 	if body != nil {
@@ -308,4 +376,147 @@ func (c *Client) SetDeviceControl(ctx context.Context, nodeID, credentialID, sec
 		return DeviceControlResult{}, fmt.Errorf("POST /api/claw/device/control/set: unexpected response shape")
 	}
 	return result, nil
+}
+
+func (c *Client) GetConfig(ctx context.Context) (string, error) {
+	out, err := c.do(ctx, http.MethodGet, "/api/config/rongcloud", nil)
+	if err != nil {
+		return "", err
+	}
+	m := pickMap(out)
+	appKey := stringField(m, "appKey")
+	if appKey == "" {
+		return "", fmt.Errorf("GET /api/config/rongcloud: unexpected response shape")
+	}
+	return appKey, nil
+}
+
+func (c *Client) FetchDeviceNodes(ctx context.Context, nodeID, credentialID, secret string) ([]AgentCredential, error) {
+	out, err := c.do(ctx, http.MethodPost, "/api/claw/device/nodes", map[string]interface{}{
+		"nodeId": nodeID, "credentialId": credentialID, "secret": secret,
+	})
+	if err != nil {
+		return nil, err
+	}
+	data, ok := out["data"].(map[string]interface{})
+	if !ok {
+		return nil, fmt.Errorf("POST /api/claw/device/nodes: unexpected response shape")
+	}
+	rawList, ok := data["nodes"].([]interface{})
+	if !ok {
+		return nil, fmt.Errorf("POST /api/claw/device/nodes: unexpected response shape")
+	}
+	encoded, err := json.Marshal(rawList)
+	if err != nil {
+		return nil, err
+	}
+	var nodes []AgentCredential
+	if err := json.Unmarshal(encoded, &nodes); err != nil {
+		return nil, fmt.Errorf("POST /api/claw/device/nodes: decode nodes: %w", err)
+	}
+	return nodes, nil
+}
+
+func (c *Client) BindDeviceAgents(ctx context.Context, nodeID, credentialID, secret string, agents []string) error {
+	_, err := c.do(ctx, http.MethodPost, "/api/claw/device/bind-agents", map[string]interface{}{
+		"nodeId": nodeID, "credentialId": credentialID, "secret": secret, "agents": agents,
+	})
+	return err
+}
+
+func (c *Client) Heartbeat(ctx context.Context, nodeID, credentialID, secret string) error {
+	_, err := c.do(ctx, http.MethodPost, "/api/claw/device/heartbeat", map[string]interface{}{
+		"nodeId": nodeID, "credentialId": credentialID, "secret": secret,
+	})
+	return err
+}
+
+func (c *Client) FetchDeviceControl(ctx context.Context, nodeID, credentialID, secret string, report DeviceControlReport) (DeviceControlSnapshot, error) {
+	payload := map[string]interface{}{
+		"nodeId": nodeID, "credentialId": credentialID, "secret": secret,
+	}
+	if report.Version != "" {
+		payload["version"] = report.Version
+	}
+	if report.Platform != "" {
+		payload["platform"] = report.Platform
+	}
+	if report.Hostname != "" {
+		payload["hostname"] = report.Hostname
+	}
+	if report.InstallDir != "" {
+		payload["installDir"] = report.InstallDir
+	}
+	if report.ServiceReady != nil {
+		payload["serviceReady"] = *report.ServiceReady
+	}
+	if report.ServiceDetail != "" {
+		payload["serviceDetail"] = report.ServiceDetail
+	}
+	if len(report.Observed) > 0 {
+		payload["observed"] = report.Observed
+	}
+	out, err := c.do(ctx, http.MethodPost, "/api/claw/device/control", payload)
+	if err != nil {
+		return DeviceControlSnapshot{}, err
+	}
+	data, ok := out["data"].(map[string]interface{})
+	if !ok {
+		return DeviceControlSnapshot{}, fmt.Errorf("POST /api/claw/device/control: unexpected response shape")
+	}
+	rawAgents, ok := data["agents"].([]interface{})
+	if !ok {
+		return DeviceControlSnapshot{}, fmt.Errorf("POST /api/claw/device/control: unexpected response shape")
+	}
+	encoded, err := json.Marshal(rawAgents)
+	if err != nil {
+		return DeviceControlSnapshot{}, err
+	}
+	var agents []AgentControlState
+	if err := json.Unmarshal(encoded, &agents); err != nil {
+		return DeviceControlSnapshot{}, fmt.Errorf("POST /api/claw/device/control: decode agents: %w", err)
+	}
+	snapshot := DeviceControlSnapshot{Agents: agents, OwnerUserID: stringField(data, "ownerUserId")}
+	if upgrade, ok := data["upgrade"].(map[string]interface{}); ok {
+		if _, hasGeneration := upgrade["generation"].(float64); hasGeneration {
+			encoded, err := json.Marshal(upgrade)
+			if err == nil {
+				var intent DeviceUpgradeIntent
+				if json.Unmarshal(encoded, &intent) == nil {
+					snapshot.Upgrade = &intent
+				}
+			}
+		}
+	}
+	return snapshot, nil
+}
+
+func (c *Client) ReportDeviceUpgrade(ctx context.Context, nodeID, credentialID, secret string, report DeviceUpgradeReport) error {
+	payload := map[string]interface{}{
+		"nodeId": nodeID, "credentialId": credentialID, "secret": secret,
+		"generation": report.Generation, "status": report.Status,
+	}
+	if report.ErrorCode != "" {
+		payload["errorCode"] = report.ErrorCode
+	}
+	if report.ErrorDetail != "" {
+		payload["errorDetail"] = report.ErrorDetail
+	}
+	if report.ReportedVersion != "" {
+		payload["reportedVersion"] = report.ReportedVersion
+	}
+	if report.ReportedPlatform != "" {
+		payload["reportedPlatform"] = report.ReportedPlatform
+	}
+	if report.ReportedHostname != "" {
+		payload["reportedHostname"] = report.ReportedHostname
+	}
+	if report.InstallDir != "" {
+		payload["installDir"] = report.InstallDir
+	}
+	_, err := c.do(ctx, http.MethodPost, "/api/claw/device/upgrade/report", payload)
+	if err != nil && strings.Contains(err.Error(), "HTTP 409") {
+		return nil
+	}
+	return err
 }

@@ -32,6 +32,9 @@
   （按账号启停，通过服务端 /api/claw/device/control/set 下发）、status、logs、
   daemon status|logs（读取与 TS 版兼容的 supervisor 状态/日志文件）。原 doctor/version 保留。
 - 已补 Go 单测覆盖 state/api/agents/rongcloudbridge，全部通过。
+- API 客户端补齐运行层所需接口：GET /api/config/rongcloud、POST /api/claw/device/nodes、
+  /api/claw/device/bind-agents、/api/claw/device/heartbeat、/api/claw/device/control
+  （含 agents/ownerUserId/upgrade）、/api/claw/device/upgrade/report（409 代次过期视为成功）。
 - 旧 Go CLI 合并待处理同名命令语义：agent（旧=工作区智能体管理 / 新=按账号启停）、
   login（旧=登录工作区 / 新=刷新设备 IM token）、daemon（旧=工作区任务守护进程 /
   新=设备 supervisor）、update（旧=multica 更新 / 新=agentsbb 自更新）。确定映射
