@@ -92,8 +92,11 @@
     - RunAgentTurn：headless 单轮执行，argv/stdin 模式（含 pi/omp 与 dsh execute 帧）、
       流式正文/思考/会话 id 回调、整段快照前缀换算、opencode part 去重、
       输出缓冲上限与硬上限、进程超时/中止、非零退出错误（含 stderr 与 stdout 尾部）、
-      运行时 error 帧保留部分正文。暂未迁移 ACP、opencode serve、activity 追踪与
-      openclaw/qwenpaw 信封解析。
+      运行时 error 帧保留部分正文；工具步骤 activity 追踪（claude/codex/opencode/
+      hermes/dsh/cursor/pi，步骤时间戳与 running→done/failed 收敛）、完成后失败工具
+      无后续正文判 agent_incomplete；openclaw/qwenpaw JSON 信封正文与思考/工具汇总、
+      openclaw 未完整收尾判定、codearts 输出清理。暂未迁移 ACP、opencode serve、
+      turn-error 分类与自动续跑。
 - 旧 Go CLI 合并待处理同名命令语义：agent（旧=工作区智能体管理 / 新=按账号启停）、
   login（旧=登录工作区 / 新=刷新设备 IM token）、daemon（旧=工作区任务守护进程 /
   新=设备 supervisor）、update（旧=multica 更新 / 新=agentsbb 自更新）。确定映射

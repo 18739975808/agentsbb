@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode/utf16"
 
+	"github.com/multica-ai/multica/server/internal/devicecli/activity"
 	"github.com/multica-ai/multica/server/internal/devicecli/agentstream"
 	"github.com/multica-ai/multica/server/internal/devicecli/stores"
 )
@@ -61,6 +62,7 @@ type TurnOptions struct {
 	HardOutputBytes  int64
 	OnChunk          func(delta string)
 	OnReasoningChunk func(chunk string)
+	OnActivity       func(steps []activity.Step)
 	OnSessionID      func(id string)
 	Logf             func(format string, args ...interface{})
 }
@@ -131,7 +133,8 @@ func RunAgentTurn(ctx context.Context, opts TurnOptions) (string, error) {
 	}
 	defer cancel()
 
-	streamJSONMode := opts.OnReasoningChunk != nil || agentstream.AgentSupportsReasoning(opts.AgentName)
+	reasoningCapable := agentstream.AgentSupportsReasoning(opts.AgentName)
+	streamJSONMode := opts.OnReasoningChunk != nil || reasoningCapable
 	hardLimit := opts.HardOutputBytes
 	if hardLimit == 0 {
 		if streamJSONMode {
@@ -250,18 +253,36 @@ func RunAgentTurn(ctx context.Context, opts TurnOptions) (string, error) {
 	lineBuf := ""
 	pendingUTF8 := []byte{}
 	partSent := map[string]int{}
+	lastToolID := ""
+	textAfterLastTool := false
+	var tracker *activity.Tracker
+	if opts.OnActivity != nil {
+		tracker = activity.NewTracker()
+	}
+	emitActivity := func() {
+		if tracker == nil || opts.OnActivity == nil {
+			return
+		}
+		opts.OnActivity(tracker.Snapshot())
+	}
+	finishActivity := func() {
+		if tracker != nil && tracker.Finish() {
+			emitActivity()
+		}
+	}
 	lastSessionID := ""
 	if stores.IsSessionID(opts.ResumeSessionID) {
 		lastSessionID = opts.ResumeSessionID
 	}
 	streamRawStdout := !EmitsJSONEnvelope(opts.AgentName)
-	streamJSONReads := streamJSONMode && argvMode
+	streamJSONReads := reasoningCapable && argvMode
 
 	pushText := func(delta string) {
 		if delta == "" {
 			return
 		}
 		streamedText += delta
+		textAfterLastTool = true
 		if opts.OnChunk != nil {
 			opts.OnChunk(delta)
 		}
@@ -300,6 +321,17 @@ func RunAgentTurn(ctx context.Context, opts TurnOptions) (string, error) {
 	}
 	emitStreamJSON := func(line string) {
 		captureSessionID(line)
+		if tracker != nil && tracker.Push(line) {
+			emitActivity()
+			snapshot := tracker.Snapshot()
+			if len(snapshot) > 0 {
+				newest := snapshot[len(snapshot)-1]
+				if newest.ID != lastToolID {
+					lastToolID = newest.ID
+					textAfterLastTool = false
+				}
+			}
+		}
 		delta := agentstream.ParseStreamJSONLine(line)
 		if delta == nil {
 			return
@@ -359,6 +391,7 @@ func RunAgentTurn(ctx context.Context, opts TurnOptions) (string, error) {
 			totalBytes += int64(len(chunk.data))
 			if hardLimit > 0 && totalBytes > hardLimit {
 				reapAfterKill()
+				finishActivity()
 				stdout := joinChunks(rawChunks)
 				return "", &TurnIncompleteError{
 					Code:        TurnOutputTruncatedCode,
@@ -421,6 +454,7 @@ func RunAgentTurn(ctx context.Context, opts TurnOptions) (string, error) {
 	}
 	stdout := joinChunks(rawChunks)
 	if waitErr != nil {
+		finishActivity()
 		code := -1
 		var exitErr *exec.ExitError
 		if errors.As(waitErr, &exitErr) && exitErr.ProcessState != nil {
@@ -443,11 +477,35 @@ func RunAgentTurn(ctx context.Context, opts TurnOptions) (string, error) {
 			pendingUTF8 = nil
 		}
 		emitStreamJSON(lineBuf)
+		finishActivity()
 		if apiErrorText != "" {
 			return "", &TurnIncompleteError{
 				Code:        TurnAPIErrorCode,
 				PartialText: strings.TrimSpace(streamedText),
 				Message:     apiErrorText,
+			}
+		}
+		steps := []activity.Step{}
+		if tracker != nil {
+			steps = tracker.Snapshot()
+		}
+		if len(steps) > 0 {
+			lastStep := steps[len(steps)-1]
+			if lastStep.Status == activity.StatusFailed && !textAfterLastTool {
+				failedCmd := clipRunes(strings.Join(strings.Fields(lastStep.Detail), " "), 120)
+				failedOut := clipRunes(strings.Join(strings.Fields(lastStep.OutputDetail), " "), 160)
+				message := "turn ended on a failed " + lastStep.Label + " with no follow-up text"
+				if failedCmd != "" {
+					message += " [cmd: " + failedCmd + "]"
+				}
+				if failedOut != "" {
+					message += " [output: " + failedOut + "]"
+				}
+				return "", &TurnIncompleteError{
+					Code:        TurnAgentIncompleteCode,
+					PartialText: streamedText,
+					Message:     message,
+				}
 			}
 		}
 		extracted, ok := agentstream.ExtractStreamJSONFinalText(stdout)
@@ -462,7 +520,68 @@ func RunAgentTurn(ctx context.Context, opts TurnOptions) (string, error) {
 		}
 		return stdout, nil
 	}
-	return stdout, nil
+	if EmitsJSONEnvelope(opts.AgentName) {
+		if capped {
+			finishActivity()
+			return "", &TurnIncompleteError{
+				Code:    TurnOutputTruncatedCode,
+				Message: fmt.Sprintf("%s envelope exceeded %d bytes", opts.AgentName, bufferLimit),
+			}
+		}
+		details := ExtractOpenclawEnvelopeDetails(stdout)
+		if details.Reasoning != "" {
+			deliverReasoning(details.Reasoning)
+		}
+		if len(details.Tools) > 0 && opts.OnActivity != nil {
+			steps := make([]activity.Step, 0, len(details.Tools))
+			for _, tool := range details.Tools {
+				kind, label := activity.ClassifyTool(tool.Name)
+				step := activity.Step{
+					ID: "oc-" + tool.Name, Kind: kind, Label: label,
+					Status: activity.StatusDone,
+				}
+				if tool.Calls > 1 {
+					step.Detail = fmt.Sprintf("共 %d 次", tool.Calls)
+				}
+				if tool.Failures > 0 && tool.Failures >= tool.Calls {
+					step.Status = activity.StatusFailed
+				}
+				steps = append(steps, step)
+			}
+			opts.OnActivity(steps)
+		}
+		health := OpenclawHealth(stdout)
+		if health.Incomplete {
+			finishActivity()
+			detail := health.Detail
+			if detail == "" {
+				detail = "unknown"
+			}
+			return "", &TurnIncompleteError{
+				Code:        TurnAgentIncompleteCode,
+				PartialText: ExtractOpenclawReply(stdout),
+				Message:     "openclaw turn did not finish: " + detail,
+			}
+		}
+	}
+	switch opts.AgentName {
+	case "openclaw":
+		return ExtractOpenclawReply(stdout), nil
+	case "qwenpaw":
+		return ExtractQwenpawReply(stdout), nil
+	case "codearts":
+		return NormalizeCodeartsOutput(stdout), nil
+	default:
+		return stdout, nil
+	}
+}
+
+func clipRunes(text string, max int) string {
+	runes := []rune(text)
+	if len(runes) <= max {
+		return text
+	}
+	return string(runes[:max])
 }
 
 func jsTail(text string, max int) string {

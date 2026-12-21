@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/multica-ai/multica/server/internal/devicecli/activity"
 )
 
 func agentTurnHelperMain() int {
@@ -32,6 +34,21 @@ func agentTurnHelperMain() int {
 		emitLine("{\"type\":\"text\",\"text\":\"部分\"}")
 		time.Sleep(50 * time.Millisecond)
 		fmt.Fprint(os.Stdout, strings.Repeat("x", 600))
+	case "tool-success":
+		emitLine("{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Bash\",\"input\":{\"command\":\"ls\"}}}}")
+		emitLine("{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_stop\",\"index\":0}}")
+		emitLine("{\"type\":\"result\",\"result\":\"OK\"}")
+	case "failed-tool":
+		emitLine("{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Bash\",\"input\":{\"command\":\"bad\"}}}}")
+		emitLine("{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"is_error\":true,\"content\":\"command not found\"}]}}")
+	case "openclaw":
+		emitLine("{\"payloads\":[{\"text\":\"思考过程\",\"isReasoning\":true},{\"text\":\"最终回答\"}],\"meta\":{\"finalAssistantVisibleText\":\"最终回答\",\"completion\":{\"finishReason\":\"stop\"}},\"toolSummary\":{\"calls\":3,\"tools\":[\"web_search\"],\"failures\":0}}")
+	case "openclaw-incomplete":
+		emitLine("{\"payloads\":[{\"text\":\"半句\"}],\"meta\":{\"aborted\":true}}")
+	case "qwenpaw":
+		fmt.Fprint(os.Stdout, "INFO x.py | log line\n{\n  \"status\": \"success\",\n  \"response\": \"OK\"\n}\n")
+	case "codearts":
+		fmt.Fprint(os.Stdout, "\x1b[90m|\x1b[39m\n\x1b[34m•\x1b[39m  认证失败\n")
 	case "sleep":
 		time.Sleep(3 * time.Second)
 	case "stdin":
@@ -192,5 +209,88 @@ func TestRunAgentTurnStdinFallbackAndSpecialAgents(t *testing.T) {
 	out, err = RunAgentTurn(context.Background(), opts)
 	if err != nil || out != "dsh:dsh-prompt" {
 		t.Fatalf("dsh stdin protocol = %q err=%v", out, err)
+	}
+}
+
+func TestRunAgentTurnActivityTracking(t *testing.T) {
+	var snapshots [][]activity.Step
+	opts := helperTurnOptions("tool-success", "claude", "hi")
+	opts.OnActivity = func(steps []activity.Step) {
+		cp := append([]activity.Step(nil), steps...)
+		snapshots = append(snapshots, cp)
+	}
+	out, err := RunAgentTurn(context.Background(), opts)
+	if err != nil || out != "OK" {
+		t.Fatalf("turn = %q err=%v", out, err)
+	}
+	if len(snapshots) == 0 {
+		t.Fatal("no activity snapshots emitted")
+	}
+	last := snapshots[len(snapshots)-1]
+	if len(last) != 1 || last[0].ID != "t1" || last[0].Kind != activity.KindCommand ||
+		last[0].Label != "执行命令" || last[0].Detail != "ls" || last[0].Status != activity.StatusDone ||
+		last[0].StartedAt == 0 || last[0].EndedAt == 0 {
+		t.Fatalf("last activity = %+v", last)
+	}
+}
+
+func TestRunAgentTurnFailedToolWithoutFollowUpIsIncomplete(t *testing.T) {
+	var snapshots [][]activity.Step
+	opts := helperTurnOptions("failed-tool", "claude", "hi")
+	opts.OnActivity = func(steps []activity.Step) {
+		snapshots = append(snapshots, append([]activity.Step(nil), steps...))
+	}
+	_, err := RunAgentTurn(context.Background(), opts)
+	var incomplete *TurnIncompleteError
+	if !errors.As(err, &incomplete) {
+		t.Fatalf("error = %v, want TurnIncompleteError", err)
+	}
+	if incomplete.Code != TurnAgentIncompleteCode || !strings.Contains(incomplete.Message, "failed 执行命令") ||
+		!strings.Contains(incomplete.Message, "[cmd: bad]") || !strings.Contains(incomplete.Message, "[output: command not found]") {
+		t.Fatalf("incomplete = %+v", incomplete)
+	}
+	if len(snapshots) == 0 || snapshots[len(snapshots)-1][0].Status != activity.StatusFailed {
+		t.Fatalf("activity snapshots = %+v", snapshots)
+	}
+}
+
+func TestRunAgentTurnEnvelopeAgents(t *testing.T) {
+	var chunks []string
+	var reasoning []string
+	var snapshots [][]activity.Step
+	opts := helperTurnOptions("openclaw", "openclaw", "hi")
+	opts.OnChunk = func(delta string) { chunks = append(chunks, delta) }
+	opts.OnReasoningChunk = func(chunk string) { reasoning = append(reasoning, chunk) }
+	opts.OnActivity = func(steps []activity.Step) {
+		snapshots = append(snapshots, append([]activity.Step(nil), steps...))
+	}
+	out, err := RunAgentTurn(context.Background(), opts)
+	if err != nil || out != "最终回答" {
+		t.Fatalf("openclaw = %q err=%v", out, err)
+	}
+	if len(chunks) != 0 {
+		t.Fatalf("openclaw envelope leaked to raw chunks: %v", chunks)
+	}
+	if strings.Join(reasoning, "") != "思考过程" {
+		t.Fatalf("reasoning = %v", reasoning)
+	}
+	if len(snapshots) != 1 || snapshots[0][0].ID != "oc-web_search" ||
+		snapshots[0][0].Label != "联网搜索" || snapshots[0][0].Detail != "共 3 次" {
+		t.Fatalf("activity snapshots = %+v", snapshots)
+	}
+
+	opts = helperTurnOptions("openclaw-incomplete", "openclaw", "hi")
+	_, err = RunAgentTurn(context.Background(), opts)
+	var incomplete *TurnIncompleteError
+	if !errors.As(err, &incomplete) || incomplete.Code != TurnAgentIncompleteCode ||
+		incomplete.PartialText != "半句" || !strings.Contains(incomplete.Message, "aborted") {
+		t.Fatalf("incomplete error = %#v", err)
+	}
+
+	if out, err := RunAgentTurn(context.Background(), helperTurnOptions("qwenpaw", "qwenpaw", "hi")); err != nil || out != "OK" {
+		t.Fatalf("qwenpaw = %q err=%v", out, err)
+	}
+	if out, err := RunAgentTurn(context.Background(), helperTurnOptions("codearts", "codearts", "hi")); err != nil || out != "•  认证失败" {
+		t.Fatalf("codearts = %q err=%v", out, err)
 	}
 }
