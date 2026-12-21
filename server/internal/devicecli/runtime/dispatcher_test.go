@@ -508,3 +508,82 @@ func TestDispatcherPrivateGateAndFsRestriction(t *testing.T) {
 		t.Fatalf("peer agent should be dropped silently: calls=%d sent=%d", h.runner.callCount(), len(h.sent())-sentBefore)
 	}
 }
+
+func TestDispatcherHtmlCardAndReviseAction(t *testing.T) {
+	h := newDispatcherHarness(t)
+	fence := strings.Repeat(string(byte(96)), 3)
+	h.depsForTest().ReviseSourceDir = t.TempDir()
+	h.runner.fn = func(_ context.Context, _ agentrun.TurnOptions) (string, error) {
+		return "说明文字\n" + fence + "html\n<h1>Hi</h1>\n" + fence, nil
+	}
+	if err := h.dispatch.Handle(context.Background(), privateTextMessage("uid-card", "生成页面", "")); err != nil {
+		t.Fatal(err)
+	}
+	first := h.lastSent(t)
+	if first.ObjectName != "card_message" {
+		t.Fatalf("card fallback object = %q", first.ObjectName)
+	}
+	var cardPayload map[string]interface{}
+	if err := json.Unmarshal([]byte(first.Content), &cardPayload); err != nil {
+		t.Fatal(err)
+	}
+	if cardPayload["msg_type"] != "card_message" {
+		t.Fatalf("card payload = %+v", cardPayload)
+	}
+	card := cardPayload["card"].(map[string]interface{})
+	cardID := card["id"].(string)
+	sections := card["sections"].([]interface{})
+	if sections[1].(map[string]interface{})["content"] != "<h1>Hi</h1>" {
+		t.Fatalf("card html = %+v", sections)
+	}
+
+	h.runner.fn = func(_ context.Context, opts agentrun.TurnOptions) (string, error) {
+		if !strings.Contains(opts.Prompt, "<h1>Hi</h1>") || !strings.Contains(opts.Prompt, "换蓝色") {
+			t.Errorf("revise prompt = %q", opts.Prompt)
+		}
+		return fence + "html\n<h1>Blue</h1>\n" + fence, nil
+	}
+	actionContent, _ := json.Marshal(map[string]interface{}{
+		"cardId": cardID,
+		"action": map[string]interface{}{
+			"type": "custom", "kind": "html_revise", "payload": map[string]interface{}{"inputValue": "换蓝色"},
+		},
+	})
+	actionMsg := InboundIMMessage{
+		ObjectName: "card_action", FromUserID: "user-1", TargetID: "user-1",
+		ConversationType: 1, Content: string(actionContent), MessageUID: "action-1",
+	}
+	if err := h.dispatch.Handle(context.Background(), actionMsg); err != nil {
+		t.Fatal(err)
+	}
+	updated := h.lastSent(t)
+	if updated.ObjectName != "card_update" {
+		t.Fatalf("card update object = %q", updated.ObjectName)
+	}
+	var updatePayload map[string]interface{}
+	_ = json.Unmarshal([]byte(updated.Content), &updatePayload)
+	if updatePayload["cardId"] != cardID || updatePayload["mode"] != "replace" || updatePayload["msg_type"] != "card_update" {
+		t.Fatalf("update payload = %+v", updatePayload)
+	}
+	updatedSections := updatePayload["card"].(map[string]interface{})["sections"].([]interface{})
+	if updatedSections[1].(map[string]interface{})["content"] != "<h1>Blue</h1>" {
+		t.Fatalf("updated card = %+v", updatePayload)
+	}
+
+	// Another user cannot revise a card they do not own.
+	actionMsg.FromUserID = "stranger"
+	actionMsg.TargetID = "stranger"
+	beforeCalls := h.runner.callCount()
+	if err := h.dispatch.Handle(context.Background(), actionMsg); err != nil {
+		t.Fatal(err)
+	}
+	var notice map[string]string
+	_ = json.Unmarshal([]byte(h.lastSent(t).Content), &notice)
+	if h.runner.callCount() != beforeCalls || !strings.Contains(notice["content"], "未找到对应的 HTML 卡片") {
+		t.Fatalf("unauthorized revise: calls=%d notice=%v", h.runner.callCount()-beforeCalls, notice)
+	}
+}
+
+func (h *dispatcherHarness) depsForTest() *DispatcherDeps {
+	return &h.dispatch.deps
+}

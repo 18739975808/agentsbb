@@ -9,12 +9,15 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf16"
 
 	"github.com/multica-ai/multica/server/internal/devicecli/activity"
 	"github.com/multica-ai/multica/server/internal/devicecli/agentrun"
+	"github.com/multica-ai/multica/server/internal/devicecli/cards"
 	"github.com/multica-ai/multica/server/internal/devicecli/chatstream"
 	"github.com/multica-ai/multica/server/internal/devicecli/opsscope"
 	"github.com/multica-ai/multica/server/internal/devicecli/permissions"
@@ -42,6 +45,7 @@ type DispatcherDeps struct {
 	AgentIdentity      string
 	ExecPath           string
 	Cwd                string
+	ReviseSourceDir    string
 	RunModel           string
 	MachineOps         bool
 	OpsBoundAgents     []string
@@ -68,12 +72,19 @@ type activeStream struct {
 	quietAbort       bool
 }
 
+type htmlCardEntry struct {
+	cardID     string
+	html       string
+	fromUserID string
+}
+
 type Dispatcher struct {
 	deps                 DispatcherDeps
 	mu                   sync.Mutex
 	activeStreams        map[string]*activeStream
 	gateNoticeLastSentAt map[string]int64
 	loggedGateReasons    map[string]bool
+	htmlCards            map[string]htmlCardEntry
 }
 
 func NewDispatcher(deps DispatcherDeps) *Dispatcher {
@@ -89,6 +100,7 @@ func NewDispatcher(deps DispatcherDeps) *Dispatcher {
 	return &Dispatcher{
 		deps: deps, activeStreams: map[string]*activeStream{},
 		gateNoticeLastSentAt: map[string]int64{}, loggedGateReasons: map[string]bool{},
+		htmlCards: map[string]htmlCardEntry{},
 	}
 }
 
@@ -135,6 +147,8 @@ func (d *Dispatcher) Handle(ctx context.Context, msg InboundIMMessage) error {
 		return d.handleText(ctx, msg)
 	case "chat_stop":
 		return d.handleChatStop(ctx, msg)
+	case "card_action":
+		return d.handleCardAction(ctx, msg)
 	case "command":
 		return d.handleCommand(ctx, msg)
 	default:
@@ -223,7 +237,7 @@ func (d *Dispatcher) handleText(ctx context.Context, msg InboundIMMessage) error
 		fsRestricted:     fsGate.Restricted,
 		behaviorPrompt:   behaviorPrompt,
 		fallback: func(out string) error {
-			return d.send(ctx, msg.FromUserID, "RC:TxtMsg", marshalTextEnvelope(out, entryAgent))
+			return d.deliverAgentReply(ctx, msg.FromUserID, out, entryAgent)
 		},
 	})
 }
@@ -308,6 +322,133 @@ func (d *Dispatcher) sendGateRejectNotice(ctx context.Context, reason, fromUserI
 	if err := d.send(ctx, fromUserID, "RC:TxtMsg", marshalTextEnvelope(notice, "")); err != nil {
 		d.logf("private gate notice send failed: %v", err)
 	}
+}
+
+func jsStringLen(text string) int {
+	return len(utf16.Encode([]rune(text)))
+}
+
+func sanitizeCardID(cardID string) string {
+	var b strings.Builder
+	for _, r := range cardID {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	if b.Len() == 0 {
+		return "_"
+	}
+	return b.String()
+}
+
+func (d *Dispatcher) deliverAgentReply(ctx context.Context, toUserID, out, opsAgent string) error {
+	result := cards.ExtractHtmlFence(out)
+	if len(result.Blocks) == 0 {
+		return d.send(ctx, toUserID, "RC:TxtMsg", marshalTextEnvelope(out, opsAgent))
+	}
+	cardID := fmt.Sprintf("card-%d-%s", d.deps.Now().UnixMilli(), randomStreamSuffix())
+	html := strings.Join(result.Blocks, "\n")
+	d.mu.Lock()
+	d.htmlCards[cardID] = htmlCardEntry{cardID: cardID, html: html, fromUserID: toUserID}
+	d.mu.Unlock()
+	payload := map[string]interface{}{
+		"msg_type": "card_message",
+		"card":     cards.BuildHtmlCard(cardID, result.Rest, html),
+	}
+	data, _ := json.Marshal(payload)
+	return d.send(ctx, toUserID, "card_message", string(data))
+}
+
+func (d *Dispatcher) findHtmlCard(cardID, fromUserID string) (htmlCardEntry, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	entry, ok := d.htmlCards[cardID]
+	if !ok || entry.fromUserID != fromUserID {
+		return htmlCardEntry{}, false
+	}
+	return entry, true
+}
+
+func (d *Dispatcher) handleCardAction(ctx context.Context, msg InboundIMMessage) error {
+	var action struct {
+		CardID string `json:"cardId"`
+		Action struct {
+			Type    string                 `json:"type"`
+			Kind    string                 `json:"kind"`
+			Payload map[string]interface{} `json:"payload"`
+		} `json:"action"`
+	}
+	if json.Unmarshal([]byte(msg.Content), &action) != nil || action.Action.Kind != "html_revise" {
+		return nil
+	}
+	instruction := ""
+	if action.Action.Payload != nil {
+		if value, ok := action.Action.Payload["inputValue"].(string); ok && strings.TrimSpace(value) != "" {
+			instruction = strings.TrimSpace(value)
+		} else if value, ok := action.Action.Payload["instruction"].(string); ok && strings.TrimSpace(value) != "" {
+			instruction = strings.TrimSpace(value)
+		}
+	}
+	if instruction == "" {
+		return nil
+	}
+	entry, ok := d.findHtmlCard(action.CardID, msg.FromUserID)
+	if !ok {
+		return d.send(ctx, msg.FromUserID, "RC:TxtMsg", marshalTextEnvelope("未找到对应的 HTML 卡片，请重新生成。", ""))
+	}
+	prompt := cards.HtmlRevisePrompt(entry.html, instruction)
+	sourcePath := ""
+	if jsStringLen(prompt) > agentrun.ArgvPromptMaxChars {
+		dir := d.deps.ReviseSourceDir
+		if dir == "" {
+			dir = os.TempDir()
+		}
+		sourcePath = filepath.Join(dir, "cm-revise-"+sanitizeCardID(entry.cardID)+".html")
+		if err := os.WriteFile(sourcePath, []byte(entry.html), 0o600); err == nil {
+			prompt = cards.HtmlReviseFromFilePrompt(sourcePath, instruction, jsStringLen(entry.html))
+		} else {
+			sourcePath = ""
+		}
+	}
+	if sourcePath != "" {
+		defer os.Remove(sourcePath)
+	}
+	sessionKey := TurnSessionKey(VenuePrivate, msg.FromUserID)
+	snapshot := d.permissionSnapshot()
+	fsGate := permissions.FsRestrictionFor(snapshot, d.agentIdentity())
+	behaviorPrompt := permissions.BehaviorPromptFor(snapshot, d.deps.PermissionNodeID, d.deps.AgentName)
+	model := d.effectiveModel(d.resolveUserModel(msg.FromUserID, ""))
+	out, err := d.withSessionResume(ctx, sessionKey, func(resumeID string) (string, error) {
+		return d.deps.Runner.Run(ctx, agentrun.TurnOptions{
+			ExecPath: d.deps.ExecPath, AgentName: d.deps.AgentName, AgentIdentity: d.deps.AgentIdentity,
+			Prompt: prompt, Model: model, SessionKey: sessionKey, ResumeSessionID: resumeID,
+			Cwd: d.deps.Cwd, FsRestricted: fsGate.Restricted, BehaviorPrompt: behaviorPrompt,
+			OnSessionID: func(id string) {
+				if d.deps.AgentSessions != nil {
+					d.deps.AgentSessions.Set(sessionKey, id)
+				}
+			},
+		})
+	})
+	if err != nil {
+		return d.send(ctx, msg.FromUserID, "RC:TxtMsg", marshalTextEnvelope("生成失败: "+err.Error(), ""))
+	}
+	result := cards.ExtractHtmlFence(out)
+	if len(result.Blocks) == 0 {
+		return d.send(ctx, msg.FromUserID, "RC:TxtMsg", marshalTextEnvelope(out, ""))
+	}
+	html := strings.Join(result.Blocks, "\n")
+	d.mu.Lock()
+	d.htmlCards[entry.cardID] = htmlCardEntry{cardID: entry.cardID, html: html, fromUserID: entry.fromUserID}
+	d.mu.Unlock()
+	payload := map[string]interface{}{
+		"msg_type": "card_update", "cardId": entry.cardID, "mode": "replace",
+		"card": cards.BuildHtmlCard(entry.cardID, result.Rest, html),
+	}
+	data, _ := json.Marshal(payload)
+	return d.send(ctx, entry.fromUserID, "card_update", string(data))
 }
 
 func (d *Dispatcher) resolveUserModel(userID, fallback string) string {

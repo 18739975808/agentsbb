@@ -109,8 +109,12 @@
   - permissions：权限快照解析（camelCase/snake_case）、旧服务端字段合并、空表
     保留上一份、签名去重、5s 缓存与文件落盘；supervisor 控制轮询同步写入
     权限快照，dispatcher 读取并执行私聊闸门，文件限制状态传入 Agent 执行层。
-    暂未迁移 ACP、opencode serve、卡片/交互、角色推荐、标题总结、设备状态/
-    讨论取消指令、指令层行为规范注入与产物上传。
+  - cards / interaction：HTML 代码块提取与卡片构造（card_message/card_update）、
+    HTML 修订提示词与超长时落盘路径；权限/提问标记解析与剥离、原生问题工具入参
+    解析、权限与提问卡片、ACP 选项映射。dispatcher 已接入 HTML 卡片交付与
+    card_action html_revise 修订（含卡片归属校验、超 8000 字符自动落盘并清理）。
+    暂未迁移 ACP、opencode serve、权限/提问 pending 交互回灌、角色推荐、标题总结、
+    设备状态/讨论取消指令、指令层行为规范注入与产物上传。
 - 旧 Go CLI 合并待处理同名命令语义：agent（旧=工作区智能体管理 / 新=按账号启停）、
   login（旧=登录工作区 / 新=刷新设备 IM token）、daemon（旧=工作区任务守护进程 /
   新=设备 supervisor）、update（旧=multica 更新 / 新=agentsbb 自更新）。确定映射
