@@ -47,6 +47,12 @@
 bash scripts/claw-app-client.test.sh
 ```
 
+约定：
+
+- `provision`：写新行时使用 `--name`/`--rate-per-min`（缺省 `xuangene`/120）；行已存在且 active 默认复用、不写库。
+- `rotate`：**只更新显式传入的字段**——不带 `--name` 不改现有 `name`，不带 `--rate-per-min` 不改现有 `rate_per_min`（避免环境默认值覆盖生产配置）；无论是否带参都会更新 `app_secret_hash` 与 `updated_at`。
+- `rollback`：要求目标行存在且 `status=active`，否则拒绝（不执行 UPDATE）。
+
 ### 4.1 核验（只读）
 
 ```bash
@@ -108,14 +114,17 @@ chmod 600 /run/secrets/unihub_app_secret.new
 # 1) 可选：把旧 secret 从 secret manager 取到仓库外权限 600 文件，供回滚
 #    （旧 secret 必须已在 secret manager 保留；不要写进仓库）
 
-# 2) 生成新 secret 并原地替换 hash（同时可更新 name/rate_per_min）
+# 2) 仅轮换 secret（不动现有 name / rate_per_min）
 DATABASE_URL='postgres://...' APP_ID=unihub \
-  scripts/claw-app-client.sh rotate --name xuangene --rate-per-min 10000 \
+  scripts/claw-app-client.sh rotate \
   > /run/secrets/unihub_app_secret.new
+
+# 需要同时调整 name / rate_per_min 时才显式带参：
+#   scripts/claw-app-client.sh rotate --name xuangene --rate-per-min 10000
 chmod 600 /run/secrets/unihub_app_secret.new
 ```
 
-- 脚本先确认行存在且 `status=active`；生成新 32 字节 secret → 新 hash → `UPDATE ... SET app_secret_hash=:'hash', name=:'name', rate_per_min=:rate, updated_at=now() WHERE app_id=:'app_id' RETURNING app_id`；`RETURNING` 命中后才输出新 secret 到 stdout 一次。
+- 脚本先确认行存在且 `status=active`；生成新 32 字节 secret → 新 hash → `UPDATE ... SET app_secret_hash=:'hash', updated_at=now() [, name=:'name'] [, rate_per_min=:rate] WHERE app_id=:'app_id' RETURNING app_id`（方括号内仅在显式传 `--name` / `--rate-per-min` 时才出现，不会用环境默认值覆盖现有值）；`RETURNING` 命中后才输出新 secret 到 stdout 一次。
 - 立即把新 secret 更新到璇玑 server 的 `XUANGENE_AGENTSBB_APP_SECRET` 并重启/滚动发布（以能生效的部署方式为准）。
 - 验证：`verify`；调一次 init 看 200 与 `last_used_at` 更新；确认旧 secret 调 init 返回 401 `应用凭据无效`。
 
@@ -133,7 +142,7 @@ printf '%s\n' "$OLD_SECRET" | DATABASE_URL='postgres://...' APP_ID=unihub \
   scripts/claw-app-client.sh rollback -
 ```
 
-- 脚本对输入 trim 后计算 `sha256` hex，执行 `UPDATE claw_app_clients SET app_secret_hash=:'hash', updated_at=now() WHERE app_id=:'app_id' RETURNING app_id`；成功打印提示到 stderr（stdout 不输出 secret）；若行不存在/未更新则失败退出。
+- 脚本先确认行存在且 `status=active`（不存在或非 active 直接拒绝、不执行 UPDATE）；对输入 trim 后计算 `sha256` hex，执行 `UPDATE claw_app_clients SET app_secret_hash=:'hash', updated_at=now() WHERE app_id=:'app_id' RETURNING app_id`；成功打印提示到 stderr（stdout 不输出 secret）；若行不存在/未更新则失败退出。
 - 回滚后再 `verify` 并做一次 init 冒烟；确认新 secret 已失效（401）。
 
 ## 5. Staging 演练与生产执行清单
