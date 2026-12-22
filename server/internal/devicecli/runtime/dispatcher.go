@@ -209,8 +209,15 @@ func (d *Dispatcher) replyEnvelope(content, opsAgent, sessionID, targetID string
 
 // noticeEnvelope is replyEnvelope without a known session/target, used for
 // acks and error notices.
-func (d *Dispatcher) noticeEnvelope(content string) string {
-	return d.replyEnvelope(content, "", "", "")
+func (d *Dispatcher) noticeEnvelope(content string, targetID ...string) string {
+	target := ""
+	if len(targetID) > 0 {
+		target = strings.TrimSpace(targetID[0])
+	}
+	if target == "" {
+		target = d.deps.SelfUserID
+	}
+	return d.replyEnvelope(content, "", "", target)
 }
 
 func (d *Dispatcher) Handle(ctx context.Context, msg InboundIMMessage) error {
@@ -272,7 +279,10 @@ func (d *Dispatcher) handleText(ctx context.Context, msg InboundIMMessage) error
 	text := parsed.Content
 	entryAgent := parsed.OpsAgent
 	envelopeSessionID := ""
-	envelopeTargetID := msg.TargetID
+	envelopeTargetID := msg.FromUserID
+	if envelopeTargetID == "" {
+		envelopeTargetID = msg.TargetID
+	}
 	if d.deps.UnifiedAccount {
 		env, err := envelope.Decode(msg.Content)
 		if err == nil && env != nil {
@@ -323,7 +333,7 @@ func (d *Dispatcher) handleText(ctx context.Context, msg InboundIMMessage) error
 		if agent == "" {
 			agent = "agent"
 		}
-		return d.send(ctx, msg.FromUserID, "RC:TxtMsg", d.noticeEnvelope(NewSessionAck(VenuePrivate, agent)))
+		return d.send(ctx, msg.FromUserID, "RC:TxtMsg", d.noticeEnvelope(NewSessionAck(VenuePrivate, agent), msg.FromUserID))
 	}
 	scopedPrompt := text
 	if d.deps.MachineOps {
@@ -486,7 +496,7 @@ func (d *Dispatcher) sendGateRejectNotice(ctx context.Context, reason, fromUserI
 	if reason == permissions.GateNoAgentEntry {
 		notice = "（" + agent + " 本轮无法响应：本节点未获得私聊授权，请在管理后台检查权限配置）"
 	}
-	if err := d.send(ctx, fromUserID, "RC:TxtMsg", d.noticeEnvelope(notice)); err != nil {
+	if err := d.send(ctx, fromUserID, "RC:TxtMsg", d.noticeEnvelope(notice, fromUserID)); err != nil {
 		d.logf("private gate notice send failed: %v", err)
 	}
 }
@@ -580,7 +590,7 @@ func (d *Dispatcher) handleCardAction(ctx context.Context, msg InboundIMMessage)
 	}
 	entry, ok := d.findHtmlCard(action.CardID, msg.FromUserID)
 	if !ok {
-		return d.send(ctx, msg.FromUserID, "RC:TxtMsg", d.noticeEnvelope("未找到对应的 HTML 卡片，请重新生成。"))
+		return d.send(ctx, msg.FromUserID, "RC:TxtMsg", d.noticeEnvelope("未找到对应的 HTML 卡片，请重新生成。", msg.FromUserID))
 	}
 	prompt := cards.HtmlRevisePrompt(entry.html, instruction)
 	sourcePath := ""
@@ -617,11 +627,11 @@ func (d *Dispatcher) handleCardAction(ctx context.Context, msg InboundIMMessage)
 		})
 	})
 	if err != nil {
-		return d.send(ctx, msg.FromUserID, "RC:TxtMsg", d.noticeEnvelope("生成失败: "+err.Error()))
+		return d.send(ctx, msg.FromUserID, "RC:TxtMsg", d.noticeEnvelope("生成失败: "+err.Error(), msg.FromUserID))
 	}
 	result := cards.ExtractHtmlFence(out)
 	if len(result.Blocks) == 0 {
-		return d.send(ctx, msg.FromUserID, "RC:TxtMsg", d.noticeEnvelope(out))
+		return d.send(ctx, msg.FromUserID, "RC:TxtMsg", d.noticeEnvelope(out, msg.FromUserID))
 	}
 	html := strings.Join(result.Blocks, "\n")
 	d.mu.Lock()
@@ -657,7 +667,7 @@ func (d *Dispatcher) effectiveModel(explicit string) string {
 func (d *Dispatcher) handleUseModel(ctx context.Context, fromUserID string, command *UseModelCommand) error {
 	store := d.deps.UserModels
 	if store == nil {
-		return d.send(ctx, fromUserID, "RC:TxtMsg", d.noticeEnvelope("本节点不支持按用户切换模型，请在设备管理里调整默认模型。"))
+		return d.send(ctx, fromUserID, "RC:TxtMsg", d.noticeEnvelope("本节点不支持按用户切换模型，请在设备管理里调整默认模型。", fromUserID))
 	}
 	switch command.Kind {
 	case UseModelSet:
@@ -669,7 +679,7 @@ func (d *Dispatcher) handleUseModel(ctx context.Context, fromUserID string, comm
 	if value, ok := store.Get(fromUserID); ok {
 		current = value
 	}
-	return d.send(ctx, fromUserID, "RC:TxtMsg", d.noticeEnvelope(FormatUseModelAck(command, current)))
+	return d.send(ctx, fromUserID, "RC:TxtMsg", d.noticeEnvelope(FormatUseModelAck(command, current), fromUserID))
 }
 
 func (d *Dispatcher) HandleRuntimeRecovery(ctx context.Context, msg InboundIMMessage, req *RuntimeRecoveryRequest) error {
