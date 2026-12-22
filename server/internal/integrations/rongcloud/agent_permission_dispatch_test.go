@@ -53,6 +53,7 @@ func newPermEnv(t *testing.T) *permEnv {
 		t.Skipf("skipping: db unreachable: %v", err)
 	}
 	t.Cleanup(pool.Close)
+	ensureRongCloudInstallation(t, pool)
 	return &permEnv{pool: pool, queries: db.New(pool), wsID: seedWorkspaceRow(t, pool)}
 }
 
