@@ -1710,7 +1710,13 @@ func (h *Handler) ClawDeleteNode(w http.ResponseWriter, r *http.Request) {
 	}
 	// unregister=true：用户在前端确认弹窗里选了「注销 Agent 并解绑」—— 融云
 	// 账号永久注销（不可恢复），必须显式 opt-in；缺省仅解除绑定。
-	if r.URL.Query().Get("unregister") == "true" {
+	// 单账号模式下 agent 没有独立融云账号，不能对虚拟节点 id 调注销；旧前端
+	// 缓存可能仍带 unregister=true，这里统一降级为普通解除绑定。
+	unregister := r.URL.Query().Get("unregister") == "true"
+	if unregister && h.RongCloudNode != nil && h.RongCloudNode.UnifiedAccountEnabled() {
+		unregister = false
+	}
+	if unregister {
 		err = ops.UnregisterNode(r.Context(), node, userID)
 	} else {
 		err = ops.UnbindNode(r.Context(), node, userID)
