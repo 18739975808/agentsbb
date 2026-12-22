@@ -995,6 +995,10 @@ type clawPairingView struct {
 	ReportedAgents []string `json:"reportedAgents,omitempty"`
 	// BoundAgents 是用户在弹窗勾选绑定后生成的 [{agent,nodeId}] 结果。
 	BoundAgents []rongcloud.BoundAgentResult `json:"boundAgents,omitempty"`
+	// MachineID / ExistingAgents 描述该设备上已经绑定给当前账号的智能体，
+	// 供绑定弹窗把它们标成「已绑定」并禁用，避免重复勾选。
+	MachineID      string   `json:"machineId,omitempty"`
+	ExistingAgents []string `json:"existingAgents,omitempty"`
 	// CLIServerURL 只在「创建票据」时下发：设备端 CLI 二进制内置的默认服务端
 	// 地址。前端拿它当比较基准 —— 设备要连的地址与它一致时命令里省略
 	// `--server`，界面上不暴露域名；不一致（测试环境/本地代理）时必须显式传
@@ -1157,7 +1161,8 @@ func (h *Handler) ClawCreatePairing(w http.ResponseWriter, r *http.Request) {
 // ClawGetPairing GET /api/claw/pairing/{ticket} —— 旧站轮询票据状态（pending →
 // claimed / expired），供绑定弹窗自动确认。
 func (h *Handler) ClawGetPairing(w http.ResponseWriter, r *http.Request) {
-	if _, ok := h.clawRequireClawUser(w, r); !ok {
+	userID, ok := h.clawRequireClawUser(w, r)
+	if !ok {
 		return
 	}
 	if h.RongCloudPairing == nil {
@@ -1184,6 +1189,34 @@ func (h *Handler) ClawGetPairing(w http.ResponseWriter, r *http.Request) {
 		Status:    session.Status,
 		ExpiresAt: session.ExpiresAt.Time.Format(time.RFC3339),
 		AIType:    h.RongCloudPairing.SessionClaimedNodeAIType(r.Context(), session),
+	}
+	if session.Status == "claimed" && h.DB != nil && h.RongCloudNode != nil {
+		var candidateIDs []pgtype.UUID
+		if len(session.CandidateNodeIds) > 0 && json.Unmarshal(session.CandidateNodeIds, &candidateIDs) == nil && len(candidateIDs) > 0 {
+			var machineID string
+			if err := h.DB.QueryRow(r.Context(),
+				`SELECT COALESCE(machine_id, '') FROM rongcloud_node WHERE id = $1`,
+				candidateIDs[0]).Scan(&machineID); err == nil && strings.TrimSpace(machineID) != "" {
+				machineID = strings.TrimSpace(machineID)
+				view.MachineID = machineID
+				if records, listErr := h.RongCloudNode.LegacyNodeRecords(r.Context(), userID); listErr == nil {
+					seen := make(map[string]bool)
+					for _, rec := range records {
+						recMachine, _ := rec["machine_id"].(string)
+						if strings.TrimSpace(recMachine) != machineID {
+							continue
+						}
+						agent, _ := rec["agent"].(string)
+						agent = strings.TrimSpace(agent)
+						if agent == "" || seen[strings.ToLower(agent)] {
+							continue
+						}
+						seen[strings.ToLower(agent)] = true
+						view.ExistingAgents = append(view.ExistingAgents, agent)
+					}
+				}
+			}
+		}
 	}
 	var reported []string
 	if len(session.ReportedAgents) > 0 && json.Unmarshal(session.ReportedAgents, &reported) == nil && len(reported) > 0 {
