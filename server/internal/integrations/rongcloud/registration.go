@@ -130,7 +130,11 @@ func newRongCloudFactory(deps ChannelDeps) channel.Factory {
 			// 节点行。机器主节点 ai_type 为空 → 无讨论能力位，天然不进 eligible。
 			creation := newRoundtableCreationService(deps.Queries, client)
 			creation.hostLoader = deps.SystemHostConfig
-			creation.nodeOwner = friendEdgeNodeOwner(deps.Queries, client, logger)
+			if deps.UnifiedAccount && deps.DB != nil {
+				creation.nodeOwner = unifiedNodeOwner(deps.Queries, deps.DB)
+			} else {
+				creation.nodeOwner = friendEdgeNodeOwner(deps.Queries, client, logger)
+			}
 			creation.routeFor = routeFor
 			discussionRuntime.attachRoundtable(creation, deps.NodeRequests)
 			// P7：v3 交互轮次引擎就绪。interactiveEnabled 是 getWorkflowCapabilities

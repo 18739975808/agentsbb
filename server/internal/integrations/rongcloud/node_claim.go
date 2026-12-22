@@ -305,6 +305,61 @@ func friendEdgeNodeOwner(queries *db.Queries, client *rongcloudAPIClient, logger
 	}
 }
 
+// unifiedNodeOwner lists the agent nodes a user can use in single-account mode.
+// In this mode binding no longer creates RongCloud friend edges for virtual
+// agent ids (they have no standalone RongCloud accounts), so ownership has to
+// come from the claimed_by_user_id projection plus approved friend requests
+// against the node's current owner.
+func unifiedNodeOwner(queries *db.Queries, dbtx db.DBTX) func(ctx context.Context, userID string) ([]db.RongcloudNode, error) {
+	return func(ctx context.Context, userID string) ([]db.RongcloudNode, error) {
+		if queries == nil || dbtx == nil {
+			return nil, errors.New("rongcloud: database not available")
+		}
+		userID = strings.TrimSpace(userID)
+		if userID == "" {
+			return nil, nil
+		}
+		rows, err := dbtx.Query(ctx, `
+			SELECT n.rongcloud_user_id
+			FROM rongcloud_node n
+			WHERE n.claimed_by_user_id = $1
+			   OR EXISTS (
+			       SELECT 1 FROM im_friend_request r
+			       WHERE r.from_user_id = $1
+			         AND r.status = 1
+			         AND r.device_node_id = n.rongcloud_user_id
+			         AND r.to_user_id = n.claimed_by_user_id
+			   )
+			ORDER BY n.created_at ASC`, userID)
+		if err != nil {
+			return nil, err
+		}
+		var ids []string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			ids = append(ids, id)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+		nodes := make([]db.RongcloudNode, 0, len(ids))
+		for _, id := range ids {
+			node, err := queries.GetRongCloudNodeByRongCloudUserID(ctx, id)
+			if err != nil {
+				continue
+			}
+			nodes = append(nodes, node)
+		}
+		return nodes, nil
+	}
+}
+
 // ---- 单拥有者换绑：绑定时把 agent 从旧拥有者迁到新拥有者 ----
 //
 // 用户口径：本机的 agent（如 opencode）只允许一个普通用户（设备拥有者）绑定。
