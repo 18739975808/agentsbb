@@ -456,6 +456,12 @@ func (h *Handler) ClawAdminListUsers(w http.ResponseWriter, r *http.Request) {
 	whereA, whereB, args := clawAdminUserListSources(keyword, status, accountType, aiType)
 	var total int
 	_ = h.DB.QueryRow(r.Context(), clawAdminUserCountSQL(whereA, whereB), args...).Scan(&total)
+	// 绑定智能体数量按认领投影统计：单账号模式下绑定不再写融云好友边，
+	// claimed_by_user_id 才是归属来源；隐藏节点（机器主节点 / ops）不计入。
+	boundCounts := map[string]int{}
+	if records, recErr := h.clawAdminListNodeRecords(r.Context()); recErr == nil {
+		boundCounts = clawAdminBoundAgentCounts(records)
+	}
 	args = append(args, pageSize, (page-1)*pageSize)
 	rows, err := h.DB.Query(r.Context(), clawAdminUserListSQL(whereA, whereB, len(args)-1, len(args)), args...)
 	if err != nil {
@@ -475,10 +481,48 @@ func (h *Handler) ClawAdminListUsers(w http.ResponseWriter, r *http.Request) {
 			"user_id": userID, "username": username, "nickname": nickname,
 			"phone": phone, "email": email, "portrait_uri": portrait,
 			"status": st, "account_type": accountType, "ai_type": aiType,
-			"created_at": createdAt.UTC().Format(time.RFC3339), "updated_at": updatedAt.UTC().Format(time.RFC3339),
+			"bound_agent_count": boundCounts[userID],
+			"created_at":        createdAt.UTC().Format(time.RFC3339), "updated_at": updatedAt.UTC().Format(time.RFC3339),
 		})
 	}
 	clawAdminOK(w, map[string]interface{}{"items": items, "total": total, "page": page, "page_size": pageSize})
+}
+
+// clawAdminBoundAgentCounts 统计每个用户绑定的可见智能体数量。
+// 只看 claimed_by_user_id 投影，并用 rongcloud.IsDisplayNode 排除机器主节点与
+// ops 运维节点（SQL 里无法重写 machineIdentityKey 的 sha256 分支，不能在库里
+// 复刻同一判据）。
+func clawAdminBoundAgentCounts(records []clawAdminNodeRecord) map[string]int {
+	counts := map[string]int{}
+	for _, rec := range records {
+		owner := strings.TrimSpace(rec.ClaimedByUserID)
+		if owner == "" || strings.TrimSpace(rec.AIType) == "" || !rongcloud.IsDisplayNode(rec.dbNode()) {
+			continue
+		}
+		counts[owner]++
+	}
+	return counts
+}
+
+// clawAdminUserBoundAgentRCIDs 合并单账号认领投影与旧模式好友边归属，
+// 返回用户在后台可查看的节点融云 id 集合。
+func clawAdminUserBoundAgentRCIDs(records []clawAdminNodeRecord, claims map[string]string, userID string) map[string]bool {
+	owned := map[string]bool{}
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return owned
+	}
+	for _, rec := range records {
+		if strings.TrimSpace(rec.ClaimedByUserID) == userID && strings.TrimSpace(rec.RongcloudUserID) != "" {
+			owned[rec.RongcloudUserID] = true
+		}
+	}
+	for nodeRCID, claimant := range claims {
+		if strings.TrimSpace(claimant) == userID && strings.TrimSpace(nodeRCID) != "" {
+			owned[nodeRCID] = true
+		}
+	}
+	return owned
 }
 
 func (h *Handler) ClawAdminGetUser(w http.ResponseWriter, r *http.Request) {
@@ -810,25 +854,17 @@ func (h *Handler) ClawAdminUserNodes(w http.ResponseWriter, r *http.Request) {
 		clawAdminOK(w, []interface{}{})
 		return
 	}
-	claims, err := h.RongCloudNode.NodeClaimants(ctx, []string{userID})
-	if err != nil {
-		clawAdminOK(w, []interface{}{})
-		return
-	}
-	owned := make(map[string]bool, len(claims))
-	for nodeRCID, claimant := range claims {
-		if claimant == userID {
-			owned[nodeRCID] = true
-		}
-	}
-	if len(owned) == 0 {
-		clawAdminOK(w, []interface{}{})
-		return
-	}
-
 	records, err := h.clawAdminListNodeRecords(ctx)
 	if err != nil {
 		clawAdminFail(w, 503, "获取设备列表失败")
+		return
+	}
+	// 单账号模式绑定只写 claimed_by_user_id，不再创建融云好友边；旧模式则
+	// 仍可能依赖好友边归属，两者取并集（好友边查询失败不阻断认领投影）。
+	claims, _ := h.RongCloudNode.NodeClaimants(ctx, []string{userID})
+	owned := clawAdminUserBoundAgentRCIDs(records, claims, userID)
+	if len(owned) == 0 {
+		clawAdminOK(w, []interface{}{})
 		return
 	}
 	names, reserved, _ := h.clawAdminNodeUserNames(ctx)
@@ -838,7 +874,7 @@ func (h *Handler) ClawAdminUserNodes(w http.ResponseWriter, r *http.Request) {
 
 	items := []clawAdminNodeRow{}
 	for _, rec := range records {
-		if !owned[rec.RongcloudUserID] || !rongcloud.IsDisplayNode(rec.dbNode()) {
+		if !owned[rec.RongcloudUserID] || !rongcloud.IsDisplayNode(rec.dbNode()) || strings.TrimSpace(rec.AIType) == "" {
 			continue
 		}
 		items = append(items, h.clawAdminNodeRowFor(
