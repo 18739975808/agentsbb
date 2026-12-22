@@ -3,7 +3,7 @@
 > 2026-12-22 · 研发工程师小英 → 架构师小爱 / 架构师小王 · 依据 `docs/engineering/2026-12-22-rc-hub-agentsbb-server-A1A4.md`（含 §4 小王裁决）。
 > 代码基线：`feat/rc-hub-server-a1`（基于 `origin/main` `f18b06471`；`claw_app_access.go`、`claw_compat.go`）。
 > 契约测试：`server/internal/handler/claw_app_access_test.go`（2026-12-22 扩展）。
-> 本文描述**当前实现已冻结的行为**；已知差异/未决项集中在 §9，未改生产逻辑。
+> 本文描述**经 2026-12-22 裁决修订后的实现与冻结行为**；已裁决项与残余边界见 §9。
 
 ## 1. 范围与调用方
 
@@ -47,13 +47,15 @@
 | --- | --- | --- | --- | --- |
 | `externalUserId` | string | 是 | trim 后非空，UTF-8 **字节数 ≤ 200** | 璇玑传 UniHub userId（UUID） |
 | `displayName` | string | 否 | trim 后 **rune 数 ≤ 64** | **璇玑不传**（§4.2）；传且与现值不同会更新昵称 |
-| `avatarUrl` | string | 否 | trim 后无显式长度上限（DB `text`） | **璇玑不传**；传且与现值不同会更新头像 |
+| `avatarUrl` | string | 否 | trim 后 **字节数 ≤ 2048** | **璇玑不传**；传且与现值不同会更新头像 |
 
 - 首次建号不传 `displayName` 时昵称兜底为 `犇马用户` + 派生 userId 末 4 位大写（确定性、可读）；不传 `avatarUrl` 用默认头像。
 - 已存在账号时：空 `displayName`/空 `avatarUrl` **不会**抹掉已有昵称/头像；非空且不同才更新。
 - 参数校验在鉴权与限流之后；校验失败不建号、不写映射。测试：`TestClawAppInitSessionValidationContract`。
 
 ### 3.2 成功响应
+
+**所有 `session/init` 响应（成功与错误）均带 `Cache-Control: no-store`**，避免 token 被中间缓存/浏览器缓存。
 
 HTTP 200，统一包络 `{code, message, data}`：
 
@@ -88,32 +90,34 @@ HTTP 200，统一包络 `{code, message, data}`：
 | 400 | 400 | `请求参数错误` | 空 body、非法 JSON、JSON 类型不匹配 |
 | 400 | 400 | `externalUserId 不能为空且不超过 200 字符` | trim 后为空或字节数 > 200 |
 | 400 | 400 | `displayName 不超过 64 字` | trim 后 rune 数 > 64 |
-| 401/403/429/500 | 同 §2 | 同 §2 | 同 §2 |
+| 400 | 400 | `avatarUrl 不超过 2048 字符` | trim 后字节数 > 2048 |
+| 401 | 401 | `应用凭据无效` | 见 §2 |
+| 403 | 403 | `应用凭据已停用` | 见 §2 |
+| 403 | 403 | `账号已被禁用` | `clawAppEnsureUser` 返回的账号 `status != 'active'`（在建号后、mint 前拦截；不会请求融云/写 token） |
+| 429 | 429 | `应用调用过于频繁，请稍后重试` | 见 §6 |
 | 500 | 500 | `初始化用户失败` | `clawAppEnsureUser` 出错（DB 等） |
 | 500 | 500 | `获取IM Token失败` | 库内 token 为空且 mint 失败/融云未配置 |
 | 500 | 500 | `校验应用凭据失败` | 鉴权阶段 DB 查询错误 |
 
-> **包络差异（已知）**：`clawEnvelope` 的 `data` 带 `omitempty`，所有 nil data 的响应（错误、`web-login-ticket` 以外）**省略 `data` 字段**，不是显式 `"data": null`。客户端应把 `data` 当可选字段解析，不要假设错误时一定有 `data`。是否改成显式 null 会动全站 `clawJSON`，待架构师裁决（§9）。
+> **包络（已裁决）**：维持 `clawEnvelope` 的 `data` `omitempty`，不改 `clawJSON`（全站影响大）。所有 nil data 的响应（包括全部错误）**省略 `data` 字段**，不是显式 `"data": null`；客户端必须把 `data` 当可选字段解析，不要假设错误时一定有 `data`。成功响应固定为 `{code:200, message:"ok", data:{...}}`。
 
 ### 3.4 token 语义：仅缺失才 mint
 
-- `clawResolveLoginToken(stored, mint)`：`strings.TrimSpace(stored) != ""` 直接返回旧 token（`minted=false`），**不请求融云、不覆盖库值**；仅空/纯空白时调用 `POST /user/getToken.json` 并在成功后 `UPDATE claw_im_users SET rongcloud_token=...`。
-- 因而重复 init（包括璇玑 server 重试、多 daemon 重启后的重调）不会重签、不会顶掉其它在线端；返回值就是库内当前 token。
-- 测试：`TestClawAppInitSessionReusesStoredTokenWithoutMint`（完全不配置融云也能 200 返回旧 token）、`TestClawAppInitSessionMintsOnlyWhenTokenMissing`（假融云：mint 恰好 1 次并回写，第二次不再调用）。
-- 例外/限制：**并发首次 init** 可能多个请求同时读到空 token 并各自调用一次 `getToken`（当前无单飞）；最终库值由最后一次 `UPDATE` 决定，各调用方拿到的 token 是否一致取决于融云 `getUserToken` 对同一 userId 重复调用是否返回同值（POC 必测项，§9）。串行/已初始化后的重复调用不受影响。
+- 常规路径：非空 token 走快路径直接返回；空/纯空白 token 走事务级 PG advisory lock（key 按 userID 固定派生：`hashtextextended("claw_app_mint_token:"+userID, 0)`，锁随事务提交/回滚释放，跨副本生效），**锁内复查** `rongcloud_token`：已被其它请求回写则直接复用，仍为空才调用 `POST /user/getToken.json` 并在同一事务内 `UPDATE claw_im_users SET rongcloud_token=...` 后提交。
+- 因而重复 init（包括璇玑 server 重试、多 daemon 重启后的重调）不会重签、不会顶掉其它在线端；并发首次 init 也只会 mint 一次，所有调用方得到同一 token，库值一致。mint 期间持有该用户的事务锁（同用户请求串行等待，其它用户互不影响）。
+- 测试：`TestClawAppInitSessionReusesStoredTokenWithoutMint`（完全不配置融云也能 200 返回旧 token）、`TestClawAppInitSessionMintsOnlyWhenTokenMissing`（假融云：mint 恰好 1 次并回写，第二次不再调用）、`TestClawAppInitSessionConcurrentIdempotency`（假融云每次返回不同 token，6 并发全部 200、返回同一 token、融云调用恰好 1 次、库值一致）。
 
 ### 3.5 幂等、并发与 `created`
 
 - 账号主键 `claw_im_users.user_id = clawAppUserID(appId, externalUserId)` 确定性；映射表 `claw_app_identities` 主键 `(app_id, external_user_id)`，写入用 `ON CONFLICT DO UPDATE`；建号用 `ON CONFLICT (user_id) DO NOTHING` 后读回 → 并发收敛到同一账号，只有 1 行映射、1 行用户。
-- 并发首建时可能多个请求都走新建分支并返回 `created=true`；契约要求调用方以 `userId`/`token` 判断身份，**禁止用 `created` 做唯一性/去重控制**。
-- 测试：`TestClawAppEnsureUserIsIdempotent`、`TestClawAppInitSessionConcurrentIdempotency`（6 并发：全部 200、同一 userId/token、DB 恰好 1 行映射 + 1 行用户）。
+- 并发首次建号时可能多个请求都走新建分支并返回 `created=true`；契约要求调用方以 `userId`/`token` 判断身份，**禁止用 `created` 做唯一性/去重控制**。
+- 测试：`TestClawAppEnsureUserIsIdempotent`、`TestClawAppInitSessionConcurrentIdempotency`（6 并发：全部 200、同一 userId/token、融云 mint 恰好 1 次、DB 恰好 1 行映射 + 1 行用户）。
 
-### 3.6 `web-login-ticket` 共用边界
+### 3.6 禁用账号与 `web-login-ticket` 共用边界
 
 - 请求体：`externalUserId`（同 §3.1 约束）；无账号时先 `clawAppEnsureUser` 再签发 5 分钟一次性票据（存 `im_web_login_sessions`，只存 sha256）。
 - 共用 §2 鉴权与 §6 应用限流（和 init 共用同一应用令牌桶）。
-- 若账号 `status != 'active'`，返回 HTTP 403 + `{code:403, message:"账号已被禁用"}`。测试：`TestClawAppWebLoginTicketRejectsDisabledUser`。
-- 注意：`session/init` 目前**不检查** `claw_im_users.status`（见 §9），两者行为不同。
+- 账号 `status != 'active'` 时：`web-login-ticket` 与 `session/init` **都**返回 HTTP 403 + `{code:403, message:"账号已被禁用"}`；`session/init` 在建号后、mint 前拦截，不调融云、不写 token。测试：`TestClawAppWebLoginTicketRejectsDisabledUser`、`TestClawAppInitSessionRejectsDisabledUserBeforeMint`。
 
 ## 4. 璇玑 server 接入要求（裁决 §4.2/§4.3）
 
@@ -197,14 +201,24 @@ HTTP 200，统一包络 `{code, message, data}`：
 - 数值到达前：先按「用户数 × 冷启动峰值/分钟 × 2–3 倍余量」估一个上限并留观测，POC/灰度后按 429 率与 P95 调整；不要设 `0`（等于关闭限流）。
 - 若产品要求按外部用户限流、跨副本分布式限流：不属于本次，单独立项（2–3d）。
 
-## 9. 已知差异 / 待架构师裁决（未改生产逻辑）
+## 9. 已裁决记录与残余边界
 
-1. **错误响应 `data` 省略**：`clawEnvelope.Data` 为 `omitempty`，错误响应实际没有 `"data"` 键；与「响应/错误均为 `{code,message,data}` 包络」的表述有字面差异。改 `clawJSON` 会动全站所有 claw 接口，先冻结为「`data` 可选」，是否显式 null 待裁决。
-2. **并发首次 init 可能重复 mint**：`clawAppMintToken` 先读后调融云再写回，无单飞/条件更新；同一新用户并发首次 init 可能多次调用 `getUserToken`。若融云重复调用返回不同 token 或踢在线，存在风险；需要 POC 实测后决定是否加 DB 级单飞/`UPDATE ... WHERE rongcloud_token=''`（以及失败清理）。当前契约测试仅验证并发收敛到同一账号与（假融云返回同值时的）同一 token；未改生产逻辑。
-3. **`session/init` 不校验用户 `status`**：`clawAppEnsureUser` 会返回已有禁用账号并继续 mint/返回 token；`web-login-ticket` 则 403 `账号已被禁用`。是否让 init 也 403 待裁决（涉及禁用账号是否应能拿到 IM token 的安全边界）。
-4. **`created` 并发不唯一**：属已知语义，契约已明确不作唯一性判据。
-5. **`avatarUrl` 无长度校验 / 未知 JSON 字段忽略 / 只解析首个 JSON 值**：现状边界已在 §3.1 记录，未收紧。
-6. **限流是单副本进程内**：多副本实际额度 = 配置 × 副本数；大客户按 §8 计算并留余量，必要时应另立分布式限流任务。
+### 9.1 已裁决（不再待定）
+
+1. **错误响应 `data` 省略**：**已裁决：维持 `clawEnvelope` 的 `data` `omitempty`，不改 `clawJSON`**（全站影响大）。`data` 视为可选字段；成功响应始终带 `data`。
+2. **并发首次 mint**：**已裁决并实现**：事务级 PG advisory lock（按 userID 固定 key）+ 锁内复查 + 缺失才 mint 回写（§3.4）；恒返回库内同一 token，测试覆盖假融云每次返回不同 token 的 6 并发。
+3. **禁用用户 init**：**已裁决并实现**：`session/init` 在建号后、mint 前检查 `status != 'active'` → 403 `账号已被禁用`（与 `web-login-ticket` 对齐，§3.3/§3.6）。
+4. **`avatarUrl` 长度**：**已裁决并实现**：trim 后字节数 > 2048 → 400 `avatarUrl 不超过 2048 字符`（§3.1/§3.3）。
+5. **安全响应头**：**已实现**：`session/init` 所有响应加 `Cache-Control: no-store`（§3.2）。
+6. **`created` 并发不唯一**：已认可语义，契约明确不作唯一性判据（§3.5）。
+7. **限流单副本进程内**：已认可现状；多副本实际额度 = 配置 × 副本数，大客户按 §8 计算并留余量，必要时应另立分布式限流任务。
+
+### 9.2 残余边界（冻结，不阻塞）
+
+- `session/init` 在 mint 期间持有该 userID 的 DB 事务与 advisory lock（同用户请求串行等待，其它用户不受影响）；依赖目标 DB 可用。
+- 未知 JSON 字段忽略；只解析第一个 JSON 值（不拒绝尾部额外内容）。
+- `rotate-token` 仍为设计稿（§5），未实现、未注册路由；POC 实测融云重复 `getToken` 行为后再决定。
+- 失败日志只记 `appId`/`userId`/`error`；尚无调用量/限流指标（A4 另行补充）。
 
 ## 10. 契约测试与运行命令
 
@@ -212,12 +226,13 @@ HTTP 200，统一包络 `{code, message, data}`：
 
 已覆盖：
 
-- token 复用不重签：`TestClawAppInitSessionReusesStoredTokenWithoutMint`
+- token 复用不重签 + 2048 字节 avatar 边界 + `Cache-Control: no-store`：`TestClawAppInitSessionReusesStoredTokenWithoutMint`
 - 仅空 token 才 mint 并回写：`TestClawAppInitSessionMintsOnlyWhenTokenMissing`
-- 参数校验/边界：`TestClawAppInitSessionValidationContract`
-- 401/403 停用/未授权：`TestClawAppInitSessionAuthContract`
-- 429 + `Retry-After`：`TestClawAppInitSessionRateLimitContract`
-- 并发幂等：`TestClawAppInitSessionConcurrentIdempotency`
+- 参数校验/边界（含 malformed JSON、长度、avatarUrl）：`TestClawAppInitSessionValidationContract`
+- 401/403 停用/未授权（含 no-store）：`TestClawAppInitSessionAuthContract`
+- 429 + `Retry-After`（含 no-store）：`TestClawAppInitSessionRateLimitContract`
+- 并发幂等 + 单次 mint（假融云每次不同 token，6 并发）：`TestClawAppInitSessionConcurrentIdempotency`
+- 禁用用户 init 403 且不调融云：`TestClawAppInitSessionRejectsDisabledUserBeforeMint`
 - 禁用账号窗口票据 403：`TestClawAppWebLoginTicketRejectsDisabledUser`
 - 既有确定性派生/限流桶/ensure 幂等/未知应用用例保留。
 
