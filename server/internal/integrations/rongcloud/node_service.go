@@ -851,6 +851,8 @@ func (s *NodeService) LegacyNodeRecords(ctx context.Context, userID string) ([]m
 		record := map[string]interface{}{
 			"node_id":         n.NodeID,
 			"node_type":       aiType,
+			"agent":           aiType,
+			"machine_id":      n.MachineID,
 			"name":            aiType,
 			"rongcloud_id":    n.RongcloudUserID,
 			"binding_role":    "owner",
@@ -859,6 +861,10 @@ func (s *NodeService) LegacyNodeRecords(ctx context.Context, userID string) ([]m
 			"status":          "active",
 			"created_at":      n.CreatedAt.Time,
 			"updated_at":      n.UpdatedAt.Time,
+		}
+		if route := s.DeliveryRouteForNode(ctx, n); route.Enabled {
+			record["unified_account"] = true
+			record["im_target_id"] = route.TransportTargetID
 		}
 		// 讨论组的「显示侧」：这台 agent 能不能被我拉进讨论组。
 		//
@@ -1037,6 +1043,21 @@ func (s *NodeService) ListUserFriends(ctx context.Context, rongCloudUserID strin
 		if blocked[f.UserID] {
 			record["groupJoinBlocked"] = true
 		}
+		// Unified-account route metadata: lets contacts route a virtual agent
+		// conversation to its owner's shared RongCloud account.
+		if s.queries != nil {
+			if node, err := s.queries.GetRongCloudNodeByRongCloudUserID(ctx, f.UserID); err == nil {
+				record["machineId"] = node.MachineID
+				record["agent"] = node.AiType.String
+				if route := s.DeliveryRouteForNode(ctx, node); route.Enabled {
+					record["unifiedAccount"] = true
+					record["imTargetId"] = route.TransportTargetID
+					if _, ok := record["ownerId"]; !ok && route.TransportTargetID != "" {
+						record["ownerId"] = route.TransportTargetID
+					}
+				}
+			}
+		}
 		list = append(list, record)
 	}
 	// 单账号模式：自有 agent 不再作为融云好友存在，直接把 claimed_by_user_id
@@ -1055,16 +1076,15 @@ func (s *NodeService) ListUserFriends(ctx context.Context, rongCloudUserID strin
 				rongCloudUserID).Scan(&ownerName)
 			rows, qErr := dbtx.Query(ctx, `
 				SELECT n.rongcloud_user_id, COALESCE(u.name,''), COALESCE(u.portrait_uri,''),
-				       COALESCE(n.ai_type,''), COALESCE(n.machine_id,'')
+				       COALESCE(n.ai_type,''), COALESCE(n.machine_id,''), COALESCE(n.node_id,'')
 				  FROM rongcloud_node n
 				  LEFT JOIN rongcloud_user u ON u.rongcloud_user_id = n.rongcloud_user_id
 				 WHERE n.claimed_by_user_id = $1
 				 ORDER BY n.created_at ASC`, rongCloudUserID)
 			if qErr == nil {
-				defer rows.Close()
 				for rows.Next() {
-					var rcID, name, portrait, aiType, machineID string
-					if err := rows.Scan(&rcID, &name, &portrait, &aiType, &machineID); err != nil {
+					var rcID, name, portrait, aiType, machineID, nodeID string
+					if err := rows.Scan(&rcID, &name, &portrait, &aiType, &machineID, &nodeID); err != nil {
 						continue
 					}
 					if rcID == "" || seen[rcID] || aiType == OpsAgentType {
@@ -1078,14 +1098,68 @@ func (s *NodeService) ListUserFriends(ctx context.Context, rongCloudUserID strin
 						name = rcID
 					}
 					record := map[string]interface{}{
-						"userId":      rcID,
-						"username":    rcID,
-						"nickname":    name,
-						"portraitUri": portrait,
-						"ownerId":     rongCloudUserID,
+						"userId":         rcID,
+						"username":       rcID,
+						"nickname":       name,
+						"portraitUri":    portrait,
+						"ownerId":        rongCloudUserID,
+						"nodeId":         nodeID,
+						"machineId":      machineID,
+						"agent":          aiType,
+						"imTargetId":     rongCloudUserID,
+						"unifiedAccount": true,
 					}
 					if ownerName != "" {
 						record["ownerName"] = ownerName
+					}
+					list = append(list, record)
+				}
+				rows.Close()
+			}
+			// 其他人分享给我的智能体：审批通过后不再建「请求方↔节点虚拟账号」
+			// 融云好友边（新节点在融云侧没有独立账号），关系真相留在
+			// im_friend_request，列表在这里补出可路由的虚拟会话条目。
+			sharedRows, sharedErr := dbtx.Query(ctx, `
+				SELECT n.rongcloud_user_id, COALESCE(u.name,''), COALESCE(u.portrait_uri,''),
+				       COALESCE(n.ai_type,''), COALESCE(n.machine_id,''), COALESCE(n.node_id,''),
+				       r.to_user_id,
+				       COALESCE(NULLIF(o.nickname,''), NULLIF(o.username,''), r.to_user_id)
+				  FROM im_friend_request r
+				  JOIN rongcloud_node n ON n.rongcloud_user_id = r.device_node_id
+				  LEFT JOIN rongcloud_user u ON u.rongcloud_user_id = n.rongcloud_user_id
+				  LEFT JOIN claw_im_users o ON o.user_id = r.to_user_id
+				 WHERE r.from_user_id = $1 AND r.status = 1
+				   AND n.claimed_by_user_id = r.to_user_id
+				 ORDER BY r.decided_at ASC`, rongCloudUserID)
+			if sharedErr == nil {
+				defer sharedRows.Close()
+				for sharedRows.Next() {
+					var rcID, name, portrait, aiType, machineID, nodeID, ownerID, sharedOwnerName string
+					if err := sharedRows.Scan(&rcID, &name, &portrait, &aiType, &machineID, &nodeID, &ownerID, &sharedOwnerName); err != nil {
+						continue
+					}
+					if rcID == "" || seen[rcID] || aiType == OpsAgentType {
+						continue
+					}
+					if machineID != "" && rcID == "rc_node_"+machineIdentityKey(machineID) {
+						continue
+					}
+					seen[rcID] = true
+					if name == "" {
+						name = rcID
+					}
+					record := map[string]interface{}{
+						"userId":         rcID,
+						"username":       rcID,
+						"nickname":       name,
+						"portraitUri":    portrait,
+						"ownerId":        ownerID,
+						"ownerName":      sharedOwnerName,
+						"nodeId":         nodeID,
+						"machineId":      machineID,
+						"agent":          aiType,
+						"imTargetId":     ownerID,
+						"unifiedAccount": true,
 					}
 					list = append(list, record)
 				}
@@ -1881,6 +1955,9 @@ type MachineAgentCredential struct {
 	// UnifiedAccount 为真时 RongCloudUser/Token 是用户共享账号，进程需按
 	// 消息 envelope 过滤 machineId/agent。
 	UnifiedAccount bool `json:"unifiedAccount,omitempty"`
+	// AgentTargetID 是该 agent 虚拟节点自己的融云 id。单账号模式下它不再
+	// 用于登录，但客户端仍以它作为会话身份，需要随 envelope/帧带给前端。
+	AgentTargetID string `json:"agentTargetId,omitempty"`
 }
 
 // BindAgents materialises the user's check-box selection: every selected
@@ -2775,6 +2852,7 @@ func (s *NodeService) MachineAgentCredentials(ctx context.Context, machineNodeID
 			Agent:         n.AiType.String,
 			NodeID:        n.NodeID,
 			RongCloudUser: n.RongcloudUserID,
+			AgentTargetID: n.RongcloudUserID,
 			Token:         string(token),
 			CredentialID:  device.CredentialID.String,
 			DeviceSecret:  string(deviceSecret),

@@ -73,6 +73,10 @@ type systemHandler struct {
 	// jscode2session；空值走默认域名与 8s 超时客户端（测试注入假服务）。
 	wechatAPIBase    string
 	wechatHTTPClient *http.Client
+	// unified-account wiring: local friend projections + shared-account routing.
+	unifiedAccount bool
+	dbtx           db.DBTX
+	routeFor       func(ctx context.Context, rcID string) DeliveryRoute
 }
 
 func newSystemHandler(client *rongcloudAPIClient, nodeID string, logger *slog.Logger, queries *db.Queries, registry *DiscussionRegistry, nodeRequests *NodeRequestBroker, groupMirror *GroupMirror, discussionRuntime *discussionRuntime, relayHub *chatroomRelayHub) *systemHandler {

@@ -1621,7 +1621,7 @@ func (h *chatroomRelayHub) AcceptResponse(ctx context.Context, senderID, request
 	for _, s := range h.sessions {
 		if s.requestID == requestID {
 			session = s
-			if s.senderRCID == senderID && s.index < len(s.members) {
+			if h.rt != nil && h.rt.senderMatchesVirtual(ctx, senderID, s.senderRCID) && s.index < len(s.members) {
 				member = s.members[s.index]
 				memberFound = true
 				done = s.currentDone

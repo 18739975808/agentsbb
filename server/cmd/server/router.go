@@ -1270,15 +1270,23 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 			// MCP 的讨论控制门面：channel 装配时回填（内部持有 discussionRuntime），
 			// 装配完在下面赋给 h.RongCloudControl。
 			var rcDiscussionControl *rongcloud.DiscussionControl
+			// Build NodeService before the channel so its unified-account route
+			// resolver can be handed to server-originated private deliveries.
+			rcClient := rongcloud.NewRongCloudAPIClientForServices(rcBox, queries, slog.Default())
+			h.RongCloudNode = rongcloud.NewNodeService(queries, rcClient, rcBox, slog.Default())
+			h.RongCloudNode.SetPerAgentOpsEnabled(envBool("CLAW_PER_AGENT_OPS_ENABLED", false))
+			h.RongCloudNode.SetUnifiedAccountEnabled(envBool("CLAW_UNIFIED_ACCOUNT", true))
 			rongcloud.RegisterRongCloud(channelRegistry, rongcloud.ChannelDeps{
-				Registrar:    rcDispatcher,
-				Decrypt:      rcBox.Open,
-				Logger:       slog.Default(),
-				Queries:      queries,
-				Registry:     rcRegistry,
-				NodeRequests: rcNodeRequests,
-				OpsChat:      rcOpsChat,
-				Quota:        rcQuota,
+				Registrar:      rcDispatcher,
+				Decrypt:        rcBox.Open,
+				Logger:         slog.Default(),
+				Queries:        queries,
+				Registry:       rcRegistry,
+				NodeRequests:   rcNodeRequests,
+				OpsChat:        rcOpsChat,
+				RouteResolver:  h.RongCloudNode.DeliveryRouteByRongCloudID,
+				UnifiedAccount: envBool("CLAW_UNIFIED_ACCOUNT", true),
+				Quota:          rcQuota,
 				DiscussionControlSink: func(control *rongcloud.DiscussionControl) {
 					rcDiscussionControl = control
 				},
@@ -1302,22 +1310,13 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 			})
 
 			// Phase 2a: construct service-layer dependencies.
-			rcClient := rongcloud.NewRongCloudAPIClientForServices(rcBox, queries, slog.Default())
 			h.RongCloudInstall = rongcloud.NewInstallService(queries, rcBox, slog.Default())
-			h.RongCloudNode = rongcloud.NewNodeService(queries, rcClient, rcBox, slog.Default())
-			// per-agent 运维账号默认退役（2026-11，融云注册用户上限 100）：
-			// 每台机器保留一个机器级 ops，作用域隔离改由提示词 + 命令层 scope
-			// 承担。需要旧行为时把 CLAW_PER_AGENT_OPS_ENABLED 置真。
-			h.RongCloudNode.SetPerAgentOpsEnabled(envBool("CLAW_PER_AGENT_OPS_ENABLED", false))
-			// 单账号身份模型：所有 agent/ops 复用认领用户的融云账号（不再按
-			// 机器/agent 注册独立融云用户占名额），消息按 envelope 里的
-			// machineId/agent/sessionId 路由。
-			h.RongCloudNode.SetUnifiedAccountEnabled(envBool("CLAW_UNIFIED_ACCOUNT", true))
 			h.RongCloudChatroom = rongcloud.NewChatroomService(queries, rcClient, slog.Default())
 			h.RongCloudPairing = rongcloud.NewPairingService(queries, rcBox, slog.Default())
 			// The coordinator needs the admin-configured 「人设提示词」 for the
 			// host node; the config row lives on the HTTP side.
 			h.RongCloudDiscussion = rongcloud.NewDiscussionService(queries, rcClient, rcRegistry, rcBridge, h.ClawDiscussionHostPersona, slog.Default())
+			h.RongCloudDiscussion.SetRouteResolver(h.RongCloudNode.DeliveryRouteByRongCloudID)
 			h.RongCloudControl = rcDiscussionControl
 			h.RongCloudNodeRequests = rcNodeRequests
 			h.OpsChat = rcOpsChat
