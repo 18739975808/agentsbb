@@ -698,7 +698,7 @@ func (h *chatroomRelayHub) pump(ctx context.Context, s *relaySession) {
 			// 判定口径：只在**确实离线**（known && !online）时跳过；问不出结论
 			// （融云 5xx/超时/响应缺 status）时照旧派发 —— 拿不到在线状态就把
 			// 全员判离线，等于用一次接口抖动让整个群哑掉，比多等一轮严重得多。
-			if online, known := nodePresenceByRCID(ctx, h.rt.client, member.rcID); known && !online {
+			if online, known := nodePresenceByRCIDWithRoute(ctx, h.rt.client, h.rt.routeFor, member.rcID); known && !online {
 				h.rt.logger.Info("relay: member offline, skipping",
 					"chatroom", s.chatroomRCID, "group", s.isGroup,
 					"target", member.rcID, "round", s.roundIndex+1)

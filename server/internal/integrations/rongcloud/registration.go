@@ -131,6 +131,7 @@ func newRongCloudFactory(deps ChannelDeps) channel.Factory {
 			creation := newRoundtableCreationService(deps.Queries, client)
 			creation.hostLoader = deps.SystemHostConfig
 			creation.nodeOwner = friendEdgeNodeOwner(deps.Queries, client, logger)
+			creation.routeFor = routeFor
 			discussionRuntime.attachRoundtable(creation, deps.NodeRequests)
 			// P7：v3 交互轮次引擎就绪。interactiveEnabled 是 getWorkflowCapabilities
 			// 翻到 [2,3] 的唯一开关；workflowAvailable 让创建编排用同一个开关判定
