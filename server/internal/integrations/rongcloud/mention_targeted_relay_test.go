@@ -42,7 +42,7 @@ func TestTargetedRelayRunsSingleRound(t *testing.T) {
 	}
 	waitUntil(t, "targeted member dispatched", func() bool {
 		s := relaySessionState(hub, "roomT1")
-		return s != nil && s.requestID != "" && s.senderRCID == "rc_a"
+		return s.exists && s.requestID != "" && s.senderRCID == "rc_a"
 	})
 	s := relaySessionState(hub, "roomT1")
 	if !s.targeted {
@@ -52,8 +52,13 @@ func TestTargetedRelayRunsSingleRound(t *testing.T) {
 		t.Fatal("targeted response should be accepted")
 	}
 	// 答完即收：会话结束，无第二轮、无后续派发。
-	waitUntil(t, "session closes after the single targeted reply", func() bool {
-		return relaySessionState(hub, "roomT1") == nil
+	waitUntil(t, "single targeted round recorded", func() bool {
+		if relaySessionState(hub, "roomT1").exists {
+			return false
+		}
+		hub.mu.Lock()
+		defer hub.mu.Unlock()
+		return len(hub.rounds["roomT1"]) == 1
 	})
 	// 答复已入档（rounds 记录，供后续上下文携带）。
 	hub.mu.Lock()
@@ -82,11 +87,11 @@ func TestTargetedRelayDispatchFailureUsesTargetNote(t *testing.T) {
 
 	// 两位都被尝试派发（失败也算尝试），最终会话正常收尾。
 	waitUntil(t, "targeted session ends after dispatch failures", func() bool {
-		return relaySessionState(hub, "roomT2") == nil
+		return !relaySessionState(hub, "roomT2").exists
 	})
 	// 定向失败占位不进 rounds（silent 语义），但会话必须已终结 ——
 	// 没有任何场外成员被拉来代答（members 里根本没有场外者可轮）。
-	if s := relaySessionState(hub, "roomT2"); s != nil {
+	if s := relaySessionState(hub, "roomT2"); s.exists {
 		t.Fatalf("定向失败后应结束会话，仍残留 %+v", s)
 	}
 }
@@ -108,7 +113,7 @@ func TestTargetedRelaySessionFields(t *testing.T) {
 	ctx := context.Background()
 	hub.StartOrQueue(ctx, "roomT3", members, "@A 你说", "", "rc_user", 5, true)
 	s := relaySessionState(hub, "roomT3")
-	if s == nil {
+	if !s.exists {
 		t.Fatal("session should exist while turn in flight")
 	}
 	if !s.targeted {
@@ -228,7 +233,7 @@ func TestTargetedRelayDispatchFailureBroadcastsTargetNote(t *testing.T) {
 	hub.StartOrQueue(ctx, "roomT5", members, "@失联的 你在吗", "", "rc_user", 1, true)
 
 	waitUntil(t, "targeted dispatch-failure session ends", func() bool {
-		return relaySessionState(hub, "roomT5") == nil
+		return !relaySessionState(hub, "roomT5").exists
 	})
 	mu.Lock()
 	defer mu.Unlock()

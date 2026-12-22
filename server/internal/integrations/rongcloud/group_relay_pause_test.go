@@ -80,7 +80,7 @@ func TestGroupRelay_PauseFinishesCurrentSpeakerThenStops(t *testing.T) {
 	}
 	waitUntil(t, "A dispatched", func() bool {
 		s := relaySessionState(hub, groupID)
-		return s != nil && s.senderRCID == "rc_a" && s.requestID != ""
+		return s.exists && s.senderRCID == "rc_a" && s.requestID != ""
 	})
 	reqA := relaySessionState(hub, groupID).requestID
 
@@ -92,7 +92,7 @@ func TestGroupRelay_PauseFinishesCurrentSpeakerThenStops(t *testing.T) {
 		t.Fatal("the in-flight speaker's reply must still be accepted after pause")
 	}
 	waitUntil(t, "session ends after the current speaker", func() bool {
-		return relaySessionState(hub, groupID) == nil
+		return !relaySessionState(hub, groupID).exists
 	})
 
 	privates, group := rec.snapshot()
@@ -141,14 +141,14 @@ func TestGroupRelay_PauseBeforeSpeakerStartsEndsEarly(t *testing.T) {
 	}
 	waitUntil(t, "A dispatched", func() bool {
 		s := relaySessionState(hub, groupID)
-		return s != nil && s.senderRCID == "rc_a" && s.requestID != ""
+		return s.exists && s.senderRCID == "rc_a" && s.requestID != ""
 	})
 
 	// A 还没发任何流帧（renews=0）时群主暂停：不应等满整轮超时。
 	paused.Store(true)
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		if relaySessionState(hub, groupID) == nil {
+		if !relaySessionState(hub, groupID).exists {
 			return
 		}
 		time.Sleep(50 * time.Millisecond)
@@ -185,7 +185,7 @@ func TestGroupRelay_PauseDropsQueuedMessage(t *testing.T) {
 	}
 	waitUntil(t, "A dispatched", func() bool {
 		s := relaySessionState(hub, groupID)
-		return s != nil && s.senderRCID == "rc_a" && s.requestID != ""
+		return s.exists && s.senderRCID == "rc_a" && s.requestID != ""
 	})
 	// 忙时又发一条：进 pending。
 	if started, queued := hub.StartGroupOrQueue(ctx, groupID, members, "第二条", "rc_user", 1, false); started || !queued {
@@ -197,7 +197,7 @@ func TestGroupRelay_PauseDropsQueuedMessage(t *testing.T) {
 		t.Fatal("reply accepted")
 	}
 	waitUntil(t, "session ends", func() bool {
-		return relaySessionState(hub, groupID) == nil
+		return !relaySessionState(hub, groupID).exists
 	})
 
 	// 收尾后不能再有任何新派发（排队那条已被丢弃）。给 pump 一点时间收尾，
@@ -206,7 +206,7 @@ func TestGroupRelay_PauseDropsQueuedMessage(t *testing.T) {
 	if len(privates) != 1 {
 		t.Fatalf("queued message must be dropped on pause, got %d dispatches", len(privates))
 	}
-	if s := relaySessionState(hub, groupID); s != nil {
+	if s := relaySessionState(hub, groupID); s.exists {
 		t.Fatalf("no new relay session should have been started: %+v", s)
 	}
 }
