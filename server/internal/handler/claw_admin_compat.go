@@ -871,16 +871,25 @@ func (h *Handler) ClawAdminUserNodes(w http.ResponseWriter, r *http.Request) {
 	descriptions, _ := h.clawAdminNodeDescriptions(ctx)
 	hostNodes := h.clawAdminReservedHostNodeKeys(ctx)
 	controls := h.clawAdminNodeControls(ctx)
+	upgrades := h.clawAdminNodeUpgrades(ctx)
+	agentCLIs := h.clawAdminNodeAgentCLIs(ctx)
+	machineNames := h.clawAdminMachineNames(records, names)
+	accountNames, _ := h.clawAdminIMAccounts(ctx)
 
 	items := []clawAdminNodeRow{}
 	for _, rec := range records {
 		if !owned[rec.RongcloudUserID] || !rongcloud.IsDisplayNode(rec.dbNode()) || strings.TrimSpace(rec.AIType) == "" {
 			continue
 		}
-		items = append(items, h.clawAdminNodeRowFor(
-			rec, names[rec.RongcloudUserID], descriptions[rec.NodeID], userID, "",
+		row := h.clawAdminNodeRowFor(
+			rec, names[rec.RongcloudUserID], descriptions[rec.NodeID], userID, accountNames[userID],
 			reserved[rec.RongcloudUserID] || hostNodes[rec.NodeID], controls[uuidToText(rec.ID)],
-		))
+		)
+		row = h.clawAdminAttachUpgrade(row, rec, upgrades, machineNames)
+		if cli, ok := agentCLIs[uuidToText(rec.ID)]; ok {
+			row = clawAdminAttachAgentCLI(row, cli, true)
+		}
+		items = append(items, row)
 	}
 	clawAdminOK(w, items)
 }
