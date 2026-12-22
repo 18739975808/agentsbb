@@ -253,23 +253,46 @@ func clawAppInitRequest(appID, secret string, body any) *http.Request {
 	return testutil.WithHeaders(req, "X-App-Id", appID, "X-App-Secret", secret)
 }
 
+func wantClawAppNoStore(t *testing.T, resp *testutil.Response) {
+	t.Helper()
+	if got := resp.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("response status %d: Cache-Control = %q, want no-store", resp.Code, got)
+	}
+}
+
 type fakeRongCloudService struct {
 	server *httptest.Server
 	mu     sync.Mutex
 	calls  int
 	last   map[string][]string
 	token  string
+	vary   bool
 }
 
 func startFakeRongCloud(t *testing.T, token string) *fakeRongCloudService {
 	t.Helper()
-	f := &fakeRongCloudService{token: token}
+	return startFakeRongCloudWith(t, token, false)
+}
+
+// startVaryingFakeRongCloud returns a different token on every mint call, so a
+// duplicate mint shows up as divergent tokens in concurrent responses.
+func startVaryingFakeRongCloud(t *testing.T, prefix string) *fakeRongCloudService {
+	t.Helper()
+	return startFakeRongCloudWith(t, prefix, true)
+}
+
+func startFakeRongCloudWith(t *testing.T, token string, vary bool) *fakeRongCloudService {
+	t.Helper()
+	f := &fakeRongCloudService{token: token, vary: vary}
 	f.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseForm()
 		f.mu.Lock()
 		f.calls++
 		f.last = r.PostForm
 		tok := f.token
+		if f.vary {
+			tok = fmt.Sprintf("%s-%d", f.token, f.calls)
+		}
 		f.mu.Unlock()
 		if r.URL.Path != "/user/getToken.json" {
 			http.NotFound(w, r)
@@ -354,6 +377,7 @@ func TestClawAppInitSessionReusesStoredTokenWithoutMint(t *testing.T) {
 	externalID := strings.Repeat("u", 200) // 200 字节边界应放行
 	cleanupClawAppIdentity(t, appID, externalID)
 	displayName := strings.Repeat("字", 64) // 64 rune 边界应放行
+	avatarURL := strings.Repeat("a", 2048) // 2048 字节边界应放行
 
 	ctx := context.Background()
 	if _, err := h.clawAppEnsureUser(ctx, appID, externalID, "", ""); err != nil {
@@ -367,7 +391,9 @@ func TestClawAppInitSessionReusesStoredTokenWithoutMint(t *testing.T) {
 		clawAppInitRequest(appID, secret, map[string]string{
 			"externalUserId": externalID,
 			"displayName":    displayName,
+			"avatarUrl":      avatarURL,
 		})).Want(http.StatusOK)
+	wantClawAppNoStore(t, env)
 	body := env.Map()
 	if got, _ := body["code"].(float64); got != 200 {
 		t.Fatalf("envelope code = %v, want 200; body=%s", body["code"], env.Text())
@@ -387,6 +413,9 @@ func TestClawAppInitSessionReusesStoredTokenWithoutMint(t *testing.T) {
 	if out.Data.Nickname != displayName {
 		t.Fatalf("nickname = %q, want 64-rune displayName", out.Data.Nickname)
 	}
+	if out.Data.PortraitURI != avatarURL {
+		t.Fatal("2048-byte avatarUrl should be accepted and returned")
+	}
 	if out.Data.Created {
 		t.Fatal("pre-seeded account must return created=false")
 	}
@@ -404,6 +433,7 @@ func TestClawAppInitSessionReusesStoredTokenWithoutMint(t *testing.T) {
 	env2 := testutil.Call(t, h.ClawAppInitSession,
 		clawAppInitRequest(appID, secret, map[string]string{"externalUserId": "  " + externalID + "  "})).
 		Want(http.StatusOK)
+	wantClawAppNoStore(t, env2)
 	var out2 clawAppInitEnvelope
 	env2.JSON(&out2)
 	if out2.Data.Token != storedToken || out2.Data.Nickname != displayName || out2.Data.Created {
@@ -431,6 +461,7 @@ func TestClawAppInitSessionMintsOnlyWhenTokenMissing(t *testing.T) {
 			"displayName":    "小英",
 			"avatarUrl":      "https://example.test/a.png",
 		})).Want(http.StatusOK)
+	wantClawAppNoStore(t, first)
 	var firstOut clawAppInitEnvelope
 	first.JSON(&firstOut)
 	if firstOut.Code != 200 || firstOut.Message != "ok" {
@@ -456,6 +487,7 @@ func TestClawAppInitSessionMintsOnlyWhenTokenMissing(t *testing.T) {
 	second := testutil.Call(t, h.ClawAppInitSession,
 		clawAppInitRequest(appID, secret, map[string]string{"externalUserId": externalID})).
 		Want(http.StatusOK)
+	wantClawAppNoStore(t, second)
 	var secondOut clawAppInitEnvelope
 	second.JSON(&secondOut)
 	if secondOut.Data.Token != "tok-fresh-minted" || secondOut.Data.Created {
@@ -486,6 +518,8 @@ func TestClawAppInitSessionValidationContract(t *testing.T) {
 	cleanupClawAppIdentity(t, appID, tooLongExt)
 	displayNameExt := "ext-bad-displayname-" + time.Now().Format("150405.000000000")
 	cleanupClawAppIdentity(t, appID, displayNameExt)
+	avatarExt := "ext-bad-avatar-" + time.Now().Format("150405.000000000")
+	cleanupClawAppIdentity(t, appID, avatarExt)
 
 	cases := []struct {
 		name     string
@@ -499,10 +533,12 @@ func TestClawAppInitSessionValidationContract(t *testing.T) {
 		{name: "blank externalUserId", body: map[string]string{"externalUserId": "   "}, wantMsg: "externalUserId 不能为空且不超过 200 字符"},
 		{name: "externalUserId over 200 bytes", body: map[string]string{"externalUserId": tooLongExt}, wantMsg: "externalUserId 不能为空且不超过 200 字符", external: tooLongExt},
 		{name: "displayName over 64 runes", body: map[string]string{"externalUserId": displayNameExt, "displayName": strings.Repeat("字", 65)}, wantMsg: "displayName 不超过 64 字", external: displayNameExt},
+		{name: "avatarUrl over 2048 bytes", body: map[string]string{"externalUserId": avatarExt, "avatarUrl": strings.Repeat("a", 2049)}, wantMsg: "avatarUrl 不超过 2048 字符", external: avatarExt},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			resp := testutil.Call(t, h.ClawAppInitSession, clawAppInitRequest(appID, secret, tc.body)).Want(http.StatusBadRequest)
+			wantClawAppNoStore(t, resp)
 			body := resp.Map()
 			if got, _ := body["code"].(float64); got != 400 {
 				t.Fatalf("envelope code = %v, want 400; body=%s", body["code"], resp.Text())
@@ -542,6 +578,7 @@ func TestClawAppInitSessionAuthContract(t *testing.T) {
 		r := testutil.Call(t, h.ClawAppInitSession,
 			testutil.JSONRequest(http.MethodPost, "/api/claw/app/session/init", map[string]string{"externalUserId": externalID})).
 			Want(http.StatusUnauthorized)
+		wantClawAppNoStore(t, r)
 		if got := r.Header().Get("WWW-Authenticate"); got != `X-App-Id realm="agentsbb"` {
 			t.Fatalf("WWW-Authenticate = %q", got)
 		}
@@ -553,6 +590,7 @@ func TestClawAppInitSessionAuthContract(t *testing.T) {
 
 	t.Run("unknown app 401", func(t *testing.T) {
 		r := testutil.Call(t, h.ClawAppInitSession, req("nosuchapp", "whatever")).Want(http.StatusUnauthorized)
+		wantClawAppNoStore(t, r)
 		if got := r.Header().Get("WWW-Authenticate"); got != `X-App-Id realm="agentsbb"` {
 			t.Fatalf("WWW-Authenticate = %q", got)
 		}
@@ -563,6 +601,7 @@ func TestClawAppInitSessionAuthContract(t *testing.T) {
 
 	t.Run("malformed app id 401", func(t *testing.T) {
 		r := testutil.Call(t, h.ClawAppInitSession, req("BadApp", secret)).Want(http.StatusUnauthorized)
+		wantClawAppNoStore(t, r)
 		if body := r.Map(); body["message"] != "应用凭据无效" {
 			t.Fatalf("envelope = %v", body)
 		}
@@ -570,6 +609,7 @@ func TestClawAppInitSessionAuthContract(t *testing.T) {
 
 	t.Run("wrong secret 401", func(t *testing.T) {
 		r := testutil.Call(t, h.ClawAppInitSession, req(appID, "wrong-secret")).Want(http.StatusUnauthorized)
+		wantClawAppNoStore(t, r)
 		if body := r.Map(); body["message"] != "应用凭据无效" {
 			t.Fatalf("envelope = %v", body)
 		}
@@ -577,6 +617,7 @@ func TestClawAppInitSessionAuthContract(t *testing.T) {
 
 	t.Run("disabled app 403 even with wrong secret", func(t *testing.T) {
 		r := testutil.Call(t, h.ClawAppInitSession, req(disabledAppID, "wrong-secret")).Want(http.StatusForbidden)
+		wantClawAppNoStore(t, r)
 		if got := r.Header().Get("WWW-Authenticate"); got != "" {
 			t.Fatalf("disabled app must not send WWW-Authenticate, got %q", got)
 		}
@@ -607,11 +648,13 @@ func TestClawAppInitSessionRateLimitContract(t *testing.T) {
 	h.ClawAppLimiter = limiter
 
 	// 限流在解析 body 之前扣令牌，所以第一条非法 body 请求也会消耗每分钟额度。
-	testutil.Call(t, h.ClawAppInitSession, clawAppInitRequest(appID, secret, `{`)).Want(http.StatusBadRequest)
+	badBody := testutil.Call(t, h.ClawAppInitSession, clawAppInitRequest(appID, secret, `{`)).Want(http.StatusBadRequest)
+	wantClawAppNoStore(t, badBody)
 
 	limited := testutil.Call(t, h.ClawAppInitSession,
 		clawAppInitRequest(appID, secret, map[string]string{"externalUserId": "never-reached"})).
 		Want(http.StatusTooManyRequests)
+	wantClawAppNoStore(t, limited)
 	if got := limited.Header().Get("Retry-After"); got != "60" {
 		t.Fatalf("Retry-After = %q, want 60", got)
 	}
@@ -634,7 +677,7 @@ func TestClawAppInitSessionConcurrentIdempotency(t *testing.T) {
 		t.Skip("handler test fixture not initialised (database unavailable)")
 	}
 	h := *testHandler
-	startFakeRongCloud(t, "tok-concurrent")
+	fake := startVaryingFakeRongCloud(t, "tok-concurrent")
 	wireTestRongCloudInstall(t, &h, "test-rong-key", "test-rong-secret")
 	appID := "test-claw-concurrent"
 	secret := clawAppTestSecret
@@ -645,8 +688,9 @@ func TestClawAppInitSessionConcurrentIdempotency(t *testing.T) {
 	const n = 6
 	start := make(chan struct{})
 	type outcome struct {
-		status int
-		body   string
+		status       int
+		body         string
+		cacheControl string
 	}
 	results := make(chan outcome, n)
 	var wg sync.WaitGroup
@@ -660,7 +704,7 @@ func TestClawAppInitSessionConcurrentIdempotency(t *testing.T) {
 			req := clawAppInitRequest(appID, secret, map[string]string{"externalUserId": externalID}).WithContext(ctx)
 			rec := httptest.NewRecorder()
 			h.ClawAppInitSession(rec, req)
-			results <- outcome{status: rec.Code, body: rec.Body.String()}
+			results <- outcome{status: rec.Code, body: rec.Body.String(), cacheControl: rec.Header().Get("Cache-Control")}
 		}()
 	}
 	close(start)
@@ -672,19 +716,74 @@ func TestClawAppInitSessionConcurrentIdempotency(t *testing.T) {
 		if r.status != http.StatusOK {
 			t.Fatalf("concurrent init status = %d, body=%s", r.status, r.body)
 		}
+		if r.cacheControl != "no-store" {
+			t.Fatalf("concurrent Cache-Control = %q, want no-store", r.cacheControl)
+		}
 		var env clawAppInitEnvelope
 		if err := json.Unmarshal([]byte(r.body), &env); err != nil {
 			t.Fatalf("decode concurrent response: %v body=%s", err, r.body)
 		}
-		if env.Data.UserID != wantUserID || env.Data.Token != "tok-concurrent" {
-			t.Fatalf("concurrent response = %+v, want userId=%q token=tok-concurrent", env.Data, wantUserID)
+		if env.Data.UserID != wantUserID || env.Data.Token != "tok-concurrent-1" {
+			t.Fatalf("concurrent response = %+v, want userId=%q token=tok-concurrent-1", env.Data, wantUserID)
 		}
+	}
+	if got := fake.callCount(); got != 1 {
+		t.Fatalf("concurrent mint calls = %d, want exactly 1", got)
+	}
+	var stored string
+	if err := testPool.QueryRow(ctx,
+		`SELECT COALESCE(rongcloud_token,'') FROM claw_im_users WHERE user_id=$1`, wantUserID).Scan(&stored); err != nil {
+		t.Fatalf("read stored token: %v", err)
+	}
+	if stored != "tok-concurrent-1" {
+		t.Fatalf("stored token = %q, want tok-concurrent-1", stored)
 	}
 	if got := dbfx.Count(t, `SELECT count(*) FROM claw_app_identities WHERE app_id=$1 AND external_user_id=$2`, appID, externalID); got != 1 {
 		t.Fatalf("identity rows = %d, want 1", got)
 	}
 	if got := dbfx.Count(t, `SELECT count(*) FROM claw_im_users WHERE user_id=$1`, wantUserID); got != 1 {
 		t.Fatalf("claw_im_users rows = %d, want 1", got)
+	}
+}
+
+// 已禁用的账号 init 必须 403，且在 mint 之前拦截（不能向融云申请或回写 token）。
+func TestClawAppInitSessionRejectsDisabledUserBeforeMint(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("handler test fixture not initialised (database unavailable)")
+	}
+	h := *testHandler
+	fake := startFakeRongCloud(t, "tok-must-not-exist")
+	wireTestRongCloudInstall(t, &h, "test-rong-key", "test-rong-secret")
+	appID := "test-claw-disabled-user"
+	secret := clawAppTestSecret
+	seedClawAppClient(t, appID, secret, "active", 0)
+	externalID := "ext-disabled-user-" + time.Now().Format("150405.000000000")
+	cleanupClawAppIdentity(t, appID, externalID)
+	ctx := context.Background()
+	if _, err := h.clawAppEnsureUser(ctx, appID, externalID, "", ""); err != nil {
+		t.Fatalf("seed ensure user: %v", err)
+	}
+	userID := clawAppUserID(appID, externalID)
+	dbfx.Exec(t, `UPDATE claw_im_users SET status='disabled' WHERE user_id=$1`, userID)
+
+	resp := testutil.Call(t, h.ClawAppInitSession,
+		clawAppInitRequest(appID, secret, map[string]string{"externalUserId": externalID})).
+		Want(http.StatusForbidden)
+	wantClawAppNoStore(t, resp)
+	body := resp.Map()
+	if body["code"] != float64(403) || body["message"] != "账号已被禁用" {
+		t.Fatalf("envelope = %v", body)
+	}
+	if got := fake.callCount(); got != 0 {
+		t.Fatalf("disabled user triggered %d rongcloud mint calls, want 0", got)
+	}
+	var stored string
+	if err := testPool.QueryRow(ctx,
+		`SELECT COALESCE(rongcloud_token,'') FROM claw_im_users WHERE user_id=$1`, userID).Scan(&stored); err != nil {
+		t.Fatalf("read stored token: %v", err)
+	}
+	if stored != "" {
+		t.Fatalf("disabled user token written: %q", stored)
 	}
 }
 
