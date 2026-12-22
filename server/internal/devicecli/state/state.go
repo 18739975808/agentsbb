@@ -31,6 +31,11 @@ type StoredCredentials struct {
 	DeviceSecret string `json:"deviceSecret,omitempty"`
 	AppKey       string `json:"appKey,omitempty"`
 	ServerURL    string `json:"serverUrl"`
+	// MachineID and UnifiedAccount are set when the server issues credentials
+	// under the single-account identity model. They make the device child
+	// route IM messages by envelope instead of by RongCloud user id.
+	MachineID      string `json:"machineId,omitempty"`
+	UnifiedAccount bool   `json:"unifiedAccount,omitempty"`
 }
 
 var legacyServerURLs = []string{

@@ -87,6 +87,11 @@ type AgentCredential struct {
 	CredentialID  string `json:"credentialId"`
 	DeviceSecret  string `json:"deviceSecret"`
 	OpsFor        string `json:"opsFor,omitempty"`
+	// Unified-account fields: when the server runs in single-account mode,
+	// every agent connects with the user's RongCloud account and routes by
+	// MachineID+Agent in the message envelope.
+	MachineID      string `json:"machineId,omitempty"`
+	UnifiedAccount bool   `json:"unifiedAccount,omitempty"`
 }
 
 type AgentControlState struct {

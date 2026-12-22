@@ -336,6 +336,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 		creds := state.StoredCredentials{
 			NodeID: node.NodeID, Token: node.Token, CredentialID: node.CredentialID,
 			DeviceSecret: node.DeviceSecret, ServerURL: s.opts.ServerURL,
+			MachineID: node.MachineID, UnifiedAccount: node.UnifiedAccount,
 		}
 		desired := "running"
 		var seenVersion *int

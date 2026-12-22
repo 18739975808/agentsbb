@@ -49,6 +49,16 @@ func ConnectTransport(ctx context.Context, opts ConnectTransportOptions) error {
 	if _, err := opts.Connector.Connect(ctx, appKey, token); err == nil {
 		return nil
 	} else {
+		if opts.Creds.UnifiedAccount {
+			// 单账号模式下 token 来自 claw_im_users.rongcloud_token，不能按
+			// agent nodeId 去刷新——那会换成 agent 账号的 token，登录成另一个
+			// 融云身份。这里只用同一个共享 token 重试一次。
+			if opts.Logf != nil {
+				opts.Logf("unified account connect failed, retrying once with the shared token: %v", err)
+			}
+			_, retryErr := opts.Connector.Connect(ctx, appKey, token)
+			return retryErr
+		}
 		if opts.Logf != nil {
 			opts.Logf("connect failed, refreshing token once and retrying: %v", err)
 		}

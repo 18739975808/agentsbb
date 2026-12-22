@@ -21,6 +21,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/devicecli/artifacts"
 	"github.com/multica-ai/multica/server/internal/devicecli/cards"
 	"github.com/multica-ai/multica/server/internal/devicecli/chatstream"
+	"github.com/multica-ai/multica/server/internal/devicecli/envelope"
 	"github.com/multica-ai/multica/server/internal/devicecli/opsscope"
 	"github.com/multica-ai/multica/server/internal/devicecli/permissions"
 	"github.com/multica-ai/multica/server/internal/devicecli/protocol"
@@ -41,8 +42,14 @@ type DispatcherDeps struct {
 	Send       func(ctx context.Context, toUserID, objectName, content string) error
 	SendStream func(ctx context.Context, conversationType int, conversationID, objectName, content string) error
 
-	SelfUserID         string
-	NodeID             string
+	SelfUserID string
+	NodeID     string
+	// UnifiedAccount turns on the one-account identity model: every message
+	// body is an envelope and routing is by MachineID+Agent instead of by
+	// RongCloud user id. Off by default so standalone/legacy callers keep the
+	// old per-account behavior.
+	UnifiedAccount     bool
+	MachineID          string
 	AgentName          string
 	AgentIdentity      string
 	ExecPath           string
@@ -142,6 +149,15 @@ func (d *Dispatcher) nodeID() string {
 	return d.deps.SelfUserID
 }
 
+// buildFrame fills in unified-account routing metadata when enabled.
+func (d *Dispatcher) buildFrame(input chatstream.FrameInput) (string, error) {
+	if d.deps.UnifiedAccount {
+		input.MachineID = d.deps.MachineID
+		input.Agent = d.agentIdentity()
+	}
+	return chatstream.BuildFrame(input)
+}
+
 func (d *Dispatcher) send(ctx context.Context, to, objectName, content string) error {
 	if d.deps.Send == nil {
 		return errors.New("runtime: Send is not configured")
@@ -158,8 +174,36 @@ func marshalTextEnvelope(content, opsAgent string) string {
 	return string(data)
 }
 
+// replyEnvelope builds the body for an outgoing agent reply. In unified mode
+// it carries kind=machineId+agent+sessionId so the client can attribute the
+// reply to the right device; otherwise it keeps the legacy text envelope.
+func (d *Dispatcher) replyEnvelope(content, opsAgent, sessionID, targetID string) string {
+	if !d.deps.UnifiedAccount {
+		return marshalTextEnvelope(content, opsAgent)
+	}
+	raw, err := envelope.AgentMessage(d.deps.MachineID, d.agentIdentity(), sessionID, targetID, content)
+	if err != nil {
+		return marshalTextEnvelope(content, opsAgent)
+	}
+	return raw
+}
+
+// noticeEnvelope is replyEnvelope without a known session/target, used for
+// acks and error notices.
+func (d *Dispatcher) noticeEnvelope(content string) string {
+	return d.replyEnvelope(content, "", "", "")
+}
+
 func (d *Dispatcher) Handle(ctx context.Context, msg InboundIMMessage) error {
-	if d.isOwnMessage(msg) {
+	// In unified mode all processes share one account, so fromUserId is the
+	// same for the sender and every receiver. The envelope's kind field is the
+	// loop guard: agent replies are never executed as fresh instructions.
+	if d.deps.UnifiedAccount {
+		if env, _ := envelope.Decode(msg.Content); env != nil && envelope.IsAgentReply(env) {
+			d.logf("im in: dropping agent reply (unified loop guard) agent=%s", env.Agent)
+			return nil
+		}
+	} else if d.isOwnMessage(msg) {
 		d.logf("im in: dropping own message type=%s (loop guard)", msg.ObjectName)
 		return nil
 	}
@@ -208,7 +252,32 @@ func (d *Dispatcher) handleText(ctx context.Context, msg InboundIMMessage) error
 	}
 	text := parsed.Content
 	entryAgent := parsed.OpsAgent
+	envelopeSessionID := ""
+	envelopeTargetID := msg.TargetID
+	if d.deps.UnifiedAccount {
+		env, err := envelope.Decode(msg.Content)
+		if err == nil && env != nil {
+			// Every process on the shared account sees this message. Only the
+			// addressed machine/agent executes it; all others drop it.
+			if !envelope.AddressedTo(env, d.deps.MachineID, d.agentIdentity()) {
+				d.logf("im in: dropping message for machine=%s agent=%s (this process is %s/%s)",
+					env.MachineID, env.Agent, d.deps.MachineID, d.agentIdentity())
+				return nil
+			}
+			text = env.Content
+			if env.Agent != "" {
+				entryAgent = env.Agent
+			}
+			envelopeSessionID = env.SessionID
+			if env.TargetID != "" {
+				envelopeTargetID = env.TargetID
+			}
+		}
+	}
 	privateSessionKey := PrivateSessionKey(msg.FromUserID, entryAgent)
+	// An explicit sessionId from the envelope wins over the derived key: it
+	// is the agent conversation the user wants to continue.
+	resumeSessionID := envelopeSessionID
 	snapshot := d.permissionSnapshot()
 	decision := permissions.DecidePrivateChat(snapshot, msg.FromUserID, d.deps.PermissionNodeID, d.deps.AgentName)
 	d.logPrivateGate(decision.Reason, msg.FromUserID)
@@ -233,7 +302,7 @@ func (d *Dispatcher) handleText(ctx context.Context, msg InboundIMMessage) error
 		if agent == "" {
 			agent = "agent"
 		}
-		return d.send(ctx, msg.FromUserID, "RC:TxtMsg", marshalTextEnvelope(NewSessionAck(VenuePrivate, agent), ""))
+		return d.send(ctx, msg.FromUserID, "RC:TxtMsg", d.noticeEnvelope(NewSessionAck(VenuePrivate, agent)))
 	}
 	scopedPrompt := text
 	if d.deps.MachineOps {
@@ -254,11 +323,16 @@ func (d *Dispatcher) handleText(ctx context.Context, msg InboundIMMessage) error
 		prompt:           scopedPrompt,
 		model:            d.effectiveModel(explicitModel),
 		sessionKey:       privateSessionKey,
+		resumeSessionID:  resumeSessionID,
 		opsAgent:         entryAgent,
 		fsRestricted:     fsGate.Restricted,
 		behaviorPrompt:   behaviorPromptForTurn(behaviorPrompt, d.deps.AgentName),
 		fallback: func(out string) error {
-			return d.deliverAgentReply(ctx, msg.FromUserID, out, entryAgent)
+			replySessionID := envelopeSessionID
+			if replySessionID == "" {
+				replySessionID = privateSessionKey
+			}
+			return d.deliverAgentReply(ctx, msg.FromUserID, out, entryAgent, replySessionID, envelopeTargetID)
 		},
 	})
 }
@@ -340,7 +414,7 @@ func (d *Dispatcher) sendGateRejectNotice(ctx context.Context, reason, fromUserI
 	if reason == permissions.GateNoAgentEntry {
 		notice = "（" + agent + " 本轮无法响应：本节点未获得私聊授权，请在管理后台检查权限配置）"
 	}
-	if err := d.send(ctx, fromUserID, "RC:TxtMsg", marshalTextEnvelope(notice, "")); err != nil {
+	if err := d.send(ctx, fromUserID, "RC:TxtMsg", d.noticeEnvelope(notice)); err != nil {
 		d.logf("private gate notice send failed: %v", err)
 	}
 }
@@ -364,10 +438,10 @@ func sanitizeCardID(cardID string) string {
 	return b.String()
 }
 
-func (d *Dispatcher) deliverAgentReply(ctx context.Context, toUserID, out, opsAgent string) error {
+func (d *Dispatcher) deliverAgentReply(ctx context.Context, toUserID, out, opsAgent, sessionID, targetID string) error {
 	result := cards.ExtractHtmlFence(out)
 	if len(result.Blocks) == 0 {
-		return d.send(ctx, toUserID, "RC:TxtMsg", marshalTextEnvelope(out, opsAgent))
+		return d.send(ctx, toUserID, "RC:TxtMsg", d.replyEnvelope(out, opsAgent, sessionID, targetID))
 	}
 	cardID := fmt.Sprintf("card-%d-%s", d.deps.Now().UnixMilli(), randomStreamSuffix())
 	html := strings.Join(result.Blocks, "\n")
@@ -422,7 +496,7 @@ func (d *Dispatcher) handleCardAction(ctx context.Context, msg InboundIMMessage)
 	}
 	entry, ok := d.findHtmlCard(action.CardID, msg.FromUserID)
 	if !ok {
-		return d.send(ctx, msg.FromUserID, "RC:TxtMsg", marshalTextEnvelope("未找到对应的 HTML 卡片，请重新生成。", ""))
+		return d.send(ctx, msg.FromUserID, "RC:TxtMsg", d.noticeEnvelope("未找到对应的 HTML 卡片，请重新生成。"))
 	}
 	prompt := cards.HtmlRevisePrompt(entry.html, instruction)
 	sourcePath := ""
@@ -459,11 +533,11 @@ func (d *Dispatcher) handleCardAction(ctx context.Context, msg InboundIMMessage)
 		})
 	})
 	if err != nil {
-		return d.send(ctx, msg.FromUserID, "RC:TxtMsg", marshalTextEnvelope("生成失败: "+err.Error(), ""))
+		return d.send(ctx, msg.FromUserID, "RC:TxtMsg", d.noticeEnvelope("生成失败: "+err.Error()))
 	}
 	result := cards.ExtractHtmlFence(out)
 	if len(result.Blocks) == 0 {
-		return d.send(ctx, msg.FromUserID, "RC:TxtMsg", marshalTextEnvelope(out, ""))
+		return d.send(ctx, msg.FromUserID, "RC:TxtMsg", d.noticeEnvelope(out))
 	}
 	html := strings.Join(result.Blocks, "\n")
 	d.mu.Lock()
@@ -499,7 +573,7 @@ func (d *Dispatcher) effectiveModel(explicit string) string {
 func (d *Dispatcher) handleUseModel(ctx context.Context, fromUserID string, command *UseModelCommand) error {
 	store := d.deps.UserModels
 	if store == nil {
-		return d.send(ctx, fromUserID, "RC:TxtMsg", marshalTextEnvelope("本节点不支持按用户切换模型，请在设备管理里调整默认模型。", ""))
+		return d.send(ctx, fromUserID, "RC:TxtMsg", d.noticeEnvelope("本节点不支持按用户切换模型，请在设备管理里调整默认模型。"))
 	}
 	switch command.Kind {
 	case UseModelSet:
@@ -511,7 +585,7 @@ func (d *Dispatcher) handleUseModel(ctx context.Context, fromUserID string, comm
 	if value, ok := store.Get(fromUserID); ok {
 		current = value
 	}
-	return d.send(ctx, fromUserID, "RC:TxtMsg", marshalTextEnvelope(FormatUseModelAck(command, current), ""))
+	return d.send(ctx, fromUserID, "RC:TxtMsg", d.noticeEnvelope(FormatUseModelAck(command, current)))
 }
 
 func (d *Dispatcher) HandleRuntimeRecovery(ctx context.Context, msg InboundIMMessage, req *RuntimeRecoveryRequest) error {
@@ -1046,7 +1120,7 @@ func (d *Dispatcher) handleChatStop(ctx context.Context, msg InboundIMMessage) e
 
 func (d *Dispatcher) replayAnsweredTurn(ctx context.Context, requestID string, prior stores.AnsweredTurn, replyTo string) error {
 	if d.deps.SendStream != nil {
-		frame, _ := chatstream.BuildFrame(chatstream.FrameInput{
+		frame, _ := d.buildFrame(chatstream.FrameInput{
 			StreamID: prior.StreamID, RequestMessageID: requestID, RequesterID: prior.RequesterID,
 			NodeID: d.nodeID(), ConversationType: prior.ConversationType, ConversationID: prior.ConversationID,
 			Seq: prior.Seq, Status: chatstream.StatusCompleted, Text: prior.Text,
@@ -1073,6 +1147,7 @@ type streamTurnRequest struct {
 	prompt           string
 	model            string
 	sessionKey       string
+	resumeSessionID  string
 	opsAgent         string
 	heartbeat        bool
 	yourTurnFrom     string
@@ -1095,12 +1170,13 @@ func (e *turnEmitter) emit(seq int, status chatstream.Status, text, reasoning, e
 	if e.d.deps.SendStream == nil {
 		return
 	}
-	frame, err := chatstream.BuildFrame(chatstream.FrameInput{
+	frame, err := e.d.buildFrame(chatstream.FrameInput{
 		StreamID: e.streamID, RequestMessageID: e.req.requestMessageID,
 		RequesterID: e.req.requesterID, NodeID: e.d.nodeID(),
 		ConversationType: e.req.conversationType, ConversationID: e.req.conversationID,
 		Seq: seq, Status: status, Text: text, Reasoning: reasoning,
 		OpsAgent: e.req.opsAgent, Activity: activitySteps, Timeline: timeline, ErrorCode: errorCode,
+		SessionID: e.req.resumeSessionID,
 	})
 	if err != nil {
 		return
@@ -1160,6 +1236,48 @@ func (d *Dispatcher) withSessionResume(ctx context.Context, sessionKey string, r
 	return out, err
 }
 
+// resumeIDFor returns the agent session id to continue. An explicit id from
+// the incoming envelope wins; otherwise the stored session for this key is
+// used (legacy behavior).
+func (d *Dispatcher) resumeIDFor(req streamTurnRequest) string {
+	if strings.TrimSpace(req.resumeSessionID) != "" {
+		return strings.TrimSpace(req.resumeSessionID)
+	}
+	if req.sessionKey != "" && d.deps.AgentSessions != nil {
+		if value, ok := d.deps.AgentSessions.Get(req.sessionKey); ok {
+			return value
+		}
+	}
+	return ""
+}
+
+// runOneTurn runs one agent turn, resolving the resume id from the envelope
+// or the local session store.
+func (d *Dispatcher) runOneTurn(ctx context.Context, req streamTurnRequest, prompt string, onPermissionRequest func(agentrun.AcpPermissionRequest), opts ...func(*agentrun.TurnOptions)) (string, error) {
+	base := agentrun.TurnOptions{
+		ExecPath: d.deps.ExecPath, AgentName: d.deps.AgentName, AgentIdentity: d.deps.AgentIdentity,
+		Prompt: prompt, Model: req.model, SessionKey: req.sessionKey, ResumeSessionID: d.resumeIDFor(req),
+		Cwd: d.deps.Cwd, FsRestricted: req.fsRestricted, BehaviorPrompt: req.behaviorPrompt,
+		Terse: req.terse, OnPermissionRequest: onPermissionRequest,
+	}
+	for _, apply := range opts {
+		apply(&base)
+	}
+	out, err := d.deps.Runner.Run(ctx, base)
+	if err != nil && base.ResumeSessionID != "" && stores.IsStaleSessionError(err) {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		d.logf("resume failed for %s (%s); retrying with a fresh session", req.sessionKey, base.ResumeSessionID)
+		if req.sessionKey != "" && d.deps.AgentSessions != nil {
+			d.deps.AgentSessions.Clear(req.sessionKey)
+		}
+		base.ResumeSessionID = ""
+		return d.deps.Runner.Run(ctx, base)
+	}
+	return out, err
+}
+
 func (d *Dispatcher) runStreamedTurn(ctx context.Context, req streamTurnRequest) error {
 	streamID := "stream-" + req.requestMessageID + "-" + randomStreamSuffix()
 	turnCtx, cancel := context.WithCancel(ctx)
@@ -1188,14 +1306,7 @@ func (d *Dispatcher) runStreamedTurn(ctx context.Context, req streamTurnRequest)
 	}
 
 	if d.deps.SendStream == nil {
-		out, err := d.withSessionResume(turnCtx, req.sessionKey, func(resumeID string) (string, error) {
-			return d.deps.Runner.Run(turnCtx, agentrun.TurnOptions{
-				ExecPath: d.deps.ExecPath, AgentName: d.deps.AgentName, AgentIdentity: d.deps.AgentIdentity,
-				Prompt: req.prompt, Model: req.model, SessionKey: req.sessionKey, ResumeSessionID: resumeID,
-				Cwd: d.deps.Cwd, FsRestricted: req.fsRestricted, BehaviorPrompt: req.behaviorPrompt,
-				Terse: req.terse, OnPermissionRequest: onPermissionRequest,
-			})
-		})
+		out, err := d.runOneTurn(turnCtx, req, req.prompt, onPermissionRequest)
 		if err != nil {
 			if turnCtx.Err() != nil {
 				return nil
@@ -1288,23 +1399,18 @@ func (d *Dispatcher) runStreamedTurn(ctx context.Context, req streamTurnRequest)
 	var out string
 	var err error
 	for {
-		out, err = d.withSessionResume(turnCtx, req.sessionKey, func(resumeID string) (string, error) {
-			return d.deps.Runner.Run(turnCtx, agentrun.TurnOptions{
-				ExecPath: d.deps.ExecPath, AgentName: d.deps.AgentName, AgentIdentity: d.deps.AgentIdentity,
-				Prompt: currentPrompt, Model: req.model, SessionKey: req.sessionKey, ResumeSessionID: resumeID,
-				Cwd: d.deps.Cwd, FsRestricted: req.fsRestricted, BehaviorPrompt: req.behaviorPrompt,
-				Terse: req.terse, OnPermissionRequest: onPermissionRequest,
-				OnChunk:          func(delta string) { sendDelta(delta, "", nil) },
-				OnReasoningChunk: func(chunk string) { sendDelta("", chunk, nil) },
-				OnActivity:       func(steps []activity.Step) { sendDelta("", "", steps) },
-				OnSessionID: func(id string) {
+		out, err = d.runOneTurn(turnCtx, req, currentPrompt, onPermissionRequest,
+			func(opts *agentrun.TurnOptions) {
+				opts.OnChunk = func(delta string) { sendDelta(delta, "", nil) }
+				opts.OnReasoningChunk = func(chunk string) { sendDelta("", chunk, nil) }
+				opts.OnActivity = func(steps []activity.Step) { sendDelta("", "", steps) }
+				opts.OnSessionID = func(id string) {
 					if req.sessionKey != "" && d.deps.AgentSessions != nil {
 						d.deps.AgentSessions.Set(req.sessionKey, id)
 					}
-				},
-				Logf: d.logf,
+				}
+				opts.Logf = d.logf
 			})
-		})
 		if err == nil {
 			break
 		}

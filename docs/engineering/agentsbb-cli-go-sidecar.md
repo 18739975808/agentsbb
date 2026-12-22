@@ -221,3 +221,41 @@
 4. sidecar go:embed 释放、发布流水线切换 Go 产物、自更新与 supervisor 服务端
    升级均已迁入 Go；sidecar 最小构建源与守护脚本已拆到 @quukk/agentsbb-sidecar，
    旧 TS CLI 代码与配置在发布验证后移除。
+
+## 单账号身份模型（unified account）
+
+旧模型是一台机器、每个 agent（含运维）各注册一个融云账号，靠账号本身隔离
+消息。新模型改为：用户、任意机器上的 agent、运维进程全部复用同一个融云账号
+（认领用户的 claw_im_users.rongcloud_token，融云 id = user_id）。区分谁是谁
+不再靠账号，而靠 IM 消息 body 里的统一信封。
+
+### 消息信封（server/internal/devicecli/envelope）
+
+私聊 RC:TxtMsg 的 content JSON 统一为：
+
+  kind       user 或 agent（标识指令 / 回复）
+  machineId  机器 id
+  agent      codex / ops / ... agent 标识
+  sessionId  agent 的多轮会话 id
+  targetId   融云会话标识（私聊对端 / 群 / 聊天室）
+  content    正文
+
+- machineId + agent 决定这条消息归哪台机器的哪个 agent。所有进程都收到同一条
+  消息，只有被点名的进程执行，其余丢弃。
+- sessionId 用于 agent 会话续接，回复时原样带出；流式 chat_stream 帧也带
+  machineId/agent/sessionId，客户端据此标注回复来自哪台机器哪个 agent。
+- kind 取代旧的 fromUserId == selfUserId 防自回环：单账号下收发双方 id 相同，
+  kind=agent 的回复被所有 agent 进程忽略，不会被当成新指令。
+- 旧 {"content":"...","opsAgent":"..."} 仍可解码，但没有 machineId/agent，
+  在单账号模式下视为未指定目标而不执行，避免被所有 agent 重复处理。
+
+### 服务端与设备端
+
+- NodeService.MachineAgentCredentials 在开关打开时（启动参数
+  CLAW_UNIFIED_ACCOUNT，默认 true）读取机器认领用户的 token，为所有 agent
+  下发同一 rongCloudUser/token，并附带 machineId 与 unifiedAccount 标志。
+  没认领或用户无 token 时退回旧的按 agent 独立账号，保证老设备可用。
+- supervisor 把这两个字段透传到子进程凭据，子进程用共享 token 建连；
+  连接失败时只重试同一个 token，不会去刷新 agent node 的 token 而换账号。
+- HTTP 通道（register/pair/heartbeat/control/文件上传）契约不变，仍用
+  node_id + device credential 标识设备；路由元数据只走 IM 消息 body。

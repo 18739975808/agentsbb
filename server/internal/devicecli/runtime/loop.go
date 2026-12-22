@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/multica-ai/multica/server/internal/devicecli/chatstream"
+	"github.com/multica-ai/multica/server/internal/devicecli/envelope"
 	"github.com/multica-ai/multica/server/internal/devicecli/protocol"
 	"github.com/multica-ai/multica/server/internal/devicecli/stores"
 )
@@ -41,6 +42,12 @@ type LoopOptions struct {
 	Dedupe            *stores.InboundReplayDedupe
 	Logf              func(format string, args ...interface{})
 	Now               func() time.Time
+	// UnifiedAccount enables envelope-based routing. Loop drops agent replies
+	// and user instructions addressed to a different machine/agent before
+	// they reach the per-conversation queue.
+	UnifiedAccount bool
+	MachineID      string
+	AgentName      string
 }
 
 // Loop consumes inbound RongCloud messages, applies loop/replay guards,
@@ -111,7 +118,20 @@ func (l *Loop) Run(ctx context.Context) error {
 
 func (l *Loop) HandleMessage(ctx context.Context, msg InboundIMMessage) {
 	l.logf("im in: type=%s from=%s conv=%d", msg.ObjectName, msg.FromUserID, msg.ConversationType)
-	if self := l.selfUserID(); self != "" && msg.FromUserID == self {
+	if l.opts.UnifiedAccount {
+		env, _ := envelope.Decode(msg.Content)
+		if env != nil {
+			if envelope.IsAgentReply(env) {
+				l.logf("im in: dropping agent reply (unified loop guard) agent=%s", env.Agent)
+				return
+			}
+			if env.Kind == envelope.KindUser && (env.MachineID != "" || env.Agent != "") &&
+				!envelope.AddressedTo(env, l.opts.MachineID, l.opts.AgentName) {
+				l.logf("im in: dropping message addressed to machine=%s agent=%s", env.MachineID, env.Agent)
+				return
+			}
+		}
+	} else if self := l.selfUserID(); self != "" && msg.FromUserID == self {
 		l.logf("im in: dropping own message (loop guard)")
 		return
 	}

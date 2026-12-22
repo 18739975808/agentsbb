@@ -221,6 +221,7 @@ func runAgentRuntimeCommand(cmd *cobra.Command, agentName, model, opsSuffix, ops
 			return bridge.SendMessageTo(ctx, conversationType, conversationID, objectName, content)
 		},
 		SelfUserID: selfUserID, NodeID: selfUserID,
+		UnifiedAccount: creds.UnifiedAccount, MachineID: creds.MachineID,
 		AgentName: execAgentName, AgentIdentity: identity,
 		ExecPath: execPath, Cwd: effectiveCwd, RunModel: model,
 		ReviseSourceDir: effectiveCwd,
@@ -291,6 +292,7 @@ func runAgentRuntimeCommand(cmd *cobra.Command, agentName, model, opsSuffix, ops
 	})
 	loop := devruntime.NewLoop(devruntime.LoopOptions{
 		Transport: transport, Dispatcher: dispatcher, ProcessedUIDsPath: processedPath, Logf: logf,
+		UnifiedAccount: creds.UnifiedAccount, MachineID: creds.MachineID, AgentName: identity,
 	})
 
 	heartbeatDone := make(chan struct{})

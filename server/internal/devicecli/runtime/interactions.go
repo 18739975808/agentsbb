@@ -244,8 +244,8 @@ func (d *Dispatcher) handleNativeQuestionActivity(ctx context.Context, steps []a
 			d.registerQuestionInteraction(ctx, parsed, requesterID, sessionKey)
 		}
 	} else {
-		_ = d.send(ctx, requesterID, "RC:TxtMsg", marshalTextEnvelope(
-			"检测到智能体使用了本设备不支持的原生提问工具，已中止这一轮。请直接用文字告诉我你的选择，我会继续。", ""))
+		_ = d.send(ctx, requesterID, "RC:TxtMsg", d.noticeEnvelope(
+			"检测到智能体使用了本设备不支持的原生提问工具，已中止这一轮。请直接用文字告诉我你的选择，我会继续。"))
 	}
 	return true
 }
@@ -315,9 +315,9 @@ func (d *Dispatcher) handleInteractionAction(ctx context.Context, msg InboundIMM
 		}
 		out, err := d.runInteractionContinuation(ctx, decisionText, pending.sessionKey)
 		if err != nil {
-			return d.send(ctx, msg.FromUserID, "RC:TxtMsg", marshalTextEnvelope("继续执行失败: "+err.Error(), ""))
+			return d.send(ctx, msg.FromUserID, "RC:TxtMsg", d.noticeEnvelope("继续执行失败: "+err.Error()))
 		}
-		return d.send(ctx, msg.FromUserID, "RC:TxtMsg", marshalTextEnvelope(out, ""))
+		return d.send(ctx, msg.FromUserID, "RC:TxtMsg", d.noticeEnvelope(out))
 
 	case "answer":
 		questionID := action.QuestionID
@@ -351,9 +351,9 @@ func (d *Dispatcher) handleInteractionAction(ctx context.Context, msg InboundIMM
 			"请基于用户的选择继续完成任务。"
 		out, err := d.runInteractionContinuation(ctx, choiceText, pending.sessionKey)
 		if err != nil {
-			return d.send(ctx, msg.FromUserID, "RC:TxtMsg", marshalTextEnvelope("回答失败: "+err.Error(), ""))
+			return d.send(ctx, msg.FromUserID, "RC:TxtMsg", d.noticeEnvelope("回答失败: "+err.Error()))
 		}
-		return d.send(ctx, msg.FromUserID, "RC:TxtMsg", marshalTextEnvelope(out, ""))
+		return d.send(ctx, msg.FromUserID, "RC:TxtMsg", d.noticeEnvelope(out))
 	}
 	return nil
 }
