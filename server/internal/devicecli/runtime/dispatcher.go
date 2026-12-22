@@ -309,6 +309,7 @@ func (d *Dispatcher) handleText(ctx context.Context, msg InboundIMMessage) error
 	// An explicit sessionId from the envelope wins over the derived key: it
 	// is the agent conversation the user wants to continue.
 	resumeSessionID := envelopeSessionID
+	explicitSession := strings.TrimSpace(resumeSessionID) != ""
 	snapshot := d.permissionSnapshot()
 	decision := permissions.DecidePrivateChat(snapshot, msg.FromUserID, d.deps.PermissionNodeID, d.deps.AgentName)
 	d.logPrivateGate(decision.Reason, msg.FromUserID)
@@ -355,11 +356,12 @@ func (d *Dispatcher) handleText(ctx context.Context, msg InboundIMMessage) error
 		model:            d.effectiveModel(explicitModel),
 		sessionKey:       privateSessionKey,
 		resumeSessionID:  resumeSessionID,
+		explicitSession:  explicitSession,
 		opsAgent:         entryAgent,
 		fsRestricted:     fsGate.Restricted,
 		behaviorPrompt:   behaviorPromptForTurn(behaviorPrompt, d.deps.AgentName),
-		fallback: func(out string) error {
-			replySessionID := envelopeSessionID
+		fallback: func(out, sessionID string) error {
+			replySessionID := sessionID
 			if replySessionID == "" {
 				replySessionID = privateSessionKey
 			}
@@ -1117,7 +1119,7 @@ func (d *Dispatcher) handleCommand(ctx context.Context, msg InboundIMMessage) er
 		yourTurnFrom:     msg.FromUserID,
 		fsRestricted:     fsGate.Restricted,
 		terse:            venue != VenuePrivate,
-		fallback: func(out string) error {
+		fallback: func(out string, _ string) error {
 			result, _ := protocol.EncodeCommandResult(cmd.RequestID, protocol.ResultKindText, map[string]interface{}{"content": out})
 			return d.send(ctx, replyTo, "command", result)
 		},
@@ -1254,13 +1256,19 @@ type streamTurnRequest struct {
 	model            string
 	sessionKey       string
 	resumeSessionID  string
+	// explicitSession is true when resumeSessionID came from the caller's
+	// message envelope: it must be honoured, never replaced by a fresh session.
+	explicitSession  bool
+	// sessionID is the actual agent session id for this turn (resumed or newly
+	// created). It is carried on every frame/reply so clients can pin it.
+	sessionID        string
 	opsAgent         string
 	heartbeat        bool
 	yourTurnFrom     string
 	fsRestricted     bool
 	terse            bool
 	behaviorPrompt   string
-	fallback         func(out string) error
+	fallback         func(out, sessionID string) error
 	onError          func(errMsg string) error
 }
 
@@ -1282,7 +1290,7 @@ func (e *turnEmitter) emit(seq int, status chatstream.Status, text, reasoning, e
 		ConversationType: e.req.conversationType, ConversationID: e.req.conversationID,
 		Seq: seq, Status: status, Text: text, Reasoning: reasoning,
 		OpsAgent: e.req.opsAgent, Activity: activitySteps, Timeline: timeline, ErrorCode: errorCode,
-		SessionID: e.req.resumeSessionID,
+		SessionID: e.req.sessionID,
 	})
 	if err != nil {
 		return
@@ -1360,9 +1368,22 @@ func (d *Dispatcher) resumeIDFor(req streamTurnRequest) string {
 // runOneTurn runs one agent turn, resolving the resume id from the envelope
 // or the local session store.
 func (d *Dispatcher) runOneTurn(ctx context.Context, req streamTurnRequest, prompt string, onPermissionRequest func(agentrun.AcpPermissionRequest), opts ...func(*agentrun.TurnOptions)) (string, error) {
+	resumeID := d.resumeIDFor(req)
+	sessionKey := req.sessionKey
+	// openclaw keys sessions by --session-key instead of a resume id; when the
+	// caller pinned a sessionId, use it as the key so the turn lands in that
+	// session bucket rather than the default per-conversation key.
+	identity := d.deps.AgentName
+	if identity == "" {
+		identity = d.deps.AgentIdentity
+	}
+	if req.explicitSession && resumeID != "" && strings.EqualFold(identity, "openclaw") {
+		sessionKey = resumeID
+	}
 	base := agentrun.TurnOptions{
 		ExecPath: d.deps.ExecPath, AgentName: d.deps.AgentName, AgentIdentity: d.deps.AgentIdentity,
-		Prompt: prompt, Model: req.model, SessionKey: req.sessionKey, ResumeSessionID: d.resumeIDFor(req),
+		Prompt: prompt, Model: req.model, SessionKey: sessionKey, ResumeSessionID: resumeID,
+		StrictResume: req.explicitSession,
 		Cwd: d.deps.Cwd, FsRestricted: req.fsRestricted, BehaviorPrompt: req.behaviorPrompt,
 		Terse: req.terse, OnPermissionRequest: onPermissionRequest,
 	}
@@ -1373,6 +1394,9 @@ func (d *Dispatcher) runOneTurn(ctx context.Context, req streamTurnRequest, prom
 	if err != nil && base.ResumeSessionID != "" && stores.IsStaleSessionError(err) {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
+		}
+		if req.explicitSession {
+			return "", fmt.Errorf("指定的会话 %s 不存在或无法续接: %w", base.ResumeSessionID, err)
 		}
 		d.logf("resume failed for %s (%s); retrying with a fresh session", req.sessionKey, base.ResumeSessionID)
 		if req.sessionKey != "" && d.deps.AgentSessions != nil {
@@ -1388,6 +1412,8 @@ func (d *Dispatcher) runStreamedTurn(ctx context.Context, req streamTurnRequest)
 	streamID := "stream-" + req.requestMessageID + "-" + randomStreamSuffix()
 	turnCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	activeSessionID := d.resumeIDFor(req)
+	req.sessionID = activeSessionID
 	stream := &activeStream{
 		streamID: streamID, requestMessageID: req.requestMessageID, requesterID: req.requesterID,
 		conversationType: req.conversationType, conversationID: req.conversationID, cancel: cancel,
@@ -1412,7 +1438,16 @@ func (d *Dispatcher) runStreamedTurn(ctx context.Context, req streamTurnRequest)
 	}
 
 	if d.deps.SendStream == nil {
-		out, err := d.runOneTurn(turnCtx, req, req.prompt, onPermissionRequest)
+		out, err := d.runOneTurn(turnCtx, req, req.prompt, onPermissionRequest, func(opts *agentrun.TurnOptions) {
+			opts.OnSessionID = func(id string) {
+				if id != "" {
+					activeSessionID = id
+					if req.sessionKey != "" && d.deps.AgentSessions != nil {
+						d.deps.AgentSessions.Set(req.sessionKey, id)
+					}
+				}
+			}
+		})
 		if err != nil {
 			if turnCtx.Err() != nil {
 				return nil
@@ -1428,7 +1463,7 @@ func (d *Dispatcher) runStreamedTurn(ctx context.Context, req streamTurnRequest)
 			out = d.emitInteractionCardsFromText(ctx, out, req.requesterID, interactionSessionKey(req))
 		}
 		if req.fallback != nil {
-			if err := req.fallback(out); err != nil {
+			if err := req.fallback(out, activeSessionID); err != nil {
 				d.logf("fallback send failed: %v", err)
 				return nil
 			}
@@ -1511,6 +1546,10 @@ func (d *Dispatcher) runStreamedTurn(ctx context.Context, req streamTurnRequest)
 				opts.OnReasoningChunk = func(chunk string) { sendDelta("", chunk, nil) }
 				opts.OnActivity = func(steps []activity.Step) { sendDelta("", "", steps) }
 				opts.OnSessionID = func(id string) {
+					if id != "" {
+						activeSessionID = id
+						emitter.req.sessionID = id
+					}
 					if req.sessionKey != "" && d.deps.AgentSessions != nil {
 						d.deps.AgentSessions.Set(req.sessionKey, id)
 					}
@@ -1573,6 +1612,16 @@ func (d *Dispatcher) runStreamedTurn(ctx context.Context, req streamTurnRequest)
 		visibleText = snapshot
 	}
 	visibleText = d.ensureVisibleReply(visibleText, uploaded)
+	if req.explicitSession && req.resumeSessionID != "" && activeSessionID != "" && activeSessionID != req.resumeSessionID {
+		err = fmt.Errorf("指定的会话 %s 无法续接（实际使用了新会话 %s）", req.resumeSessionID, activeSessionID)
+		if req.onError != nil {
+			_ = req.onError(err.Error())
+		}
+		if !emitter.terminal {
+			emitter.emit(seq, chatstream.StatusFailed, snapshot, reasoningSnapshot, agentrun.TurnAgentFailedCode, activitySnapshot, timeline)
+		}
+		return nil
+	}
 	if req.conversationType == 1 {
 		visibleText = d.emitInteractionCardsFromText(ctx, visibleText, req.requesterID, interactionSessionKey(req))
 	}
@@ -1580,7 +1629,7 @@ func (d *Dispatcher) runStreamedTurn(ctx context.Context, req streamTurnRequest)
 	emitter.emit(terminalSeq, chatstream.StatusCompleted, visibleText, reasoningSnapshot, "", activitySnapshot, timeline)
 	seq++
 	if req.fallback != nil {
-		if err := req.fallback(visibleText); err != nil {
+		if err := req.fallback(visibleText, activeSessionID); err != nil {
 			d.logf("fallback send failed: %v", err)
 			if req.onError != nil {
 				_ = req.onError(err.Error())

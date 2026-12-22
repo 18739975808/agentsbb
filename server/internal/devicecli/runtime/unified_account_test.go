@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 
 	"github.com/multica-ai/multica/server/internal/devicecli/agentrun"
@@ -123,5 +124,75 @@ func TestUnifiedAccountStreamFramesCarryRoutingEnvelope(t *testing.T) {
 		if frame["machineId"] != "machine-1" || frame["agent"] != "codex" {
 			t.Fatalf("frame missing routing fields: %+v", frame)
 		}
+	}
+}
+
+func TestUnifiedAccountExplicitSessionIsStrict(t *testing.T) {
+	h := newUnifiedHarness(t)
+	var resumes []string
+	h.runner.fn = func(_ context.Context, opts agentrun.TurnOptions) (string, error) {
+		resumes = append(resumes, opts.ResumeSessionID)
+		return "", errors.New("session missing-session not found")
+	}
+	if err := h.dispatch.Handle(context.Background(), unifiedUserMessage(t, "machine-1", "codex", "missing-session", "继续")); err != nil {
+		t.Fatal(err)
+	}
+	if h.runner.callCount() != 1 {
+		t.Fatalf("runner calls = %d, want 1 (must not fall back to a fresh session)", h.runner.callCount())
+	}
+	if len(resumes) != 1 || resumes[0] != "missing-session" {
+		t.Fatalf("resume IDs = %v, want [missing-session]", resumes)
+	}
+	frames := h.streamFrames(t)
+	if len(frames) == 0 || frames[len(frames)-1]["status"] != "failed" {
+		t.Fatalf("terminal frame = %+v, want failed", frames)
+	}
+}
+
+func TestUnifiedAccountFramesAndReplyCarryActualSessionID(t *testing.T) {
+	h := newUnifiedHarness(t)
+	h.runner.fn = func(_ context.Context, opts agentrun.TurnOptions) (string, error) {
+		if opts.OnSessionID != nil {
+			opts.OnSessionID("session-actual-42")
+		}
+		return "完成", nil
+	}
+	if err := h.dispatch.Handle(context.Background(), unifiedUserMessage(t, "machine-1", "codex", "", "开始")); err != nil {
+		t.Fatal(err)
+	}
+	frames := h.streamFrames(t)
+	if len(frames) == 0 {
+		t.Fatal("no stream frames emitted")
+	}
+	last := frames[len(frames)-1]
+	if last["sessionId"] != "session-actual-42" {
+		t.Fatalf("terminal frame sessionId = %v, want session-actual-42", last["sessionId"])
+	}
+	var env envelope.Envelope
+	if err := json.Unmarshal([]byte(h.lastSent(t).Content), &env); err != nil {
+		t.Fatal(err)
+	}
+	if env.SessionID != "session-actual-42" {
+		t.Fatalf("fallback reply sessionId = %q, want session-actual-42", env.SessionID)
+	}
+}
+
+func TestUnifiedAccountExplicitSessionMismatchFails(t *testing.T) {
+	h := newUnifiedHarness(t)
+	h.runner.fn = func(_ context.Context, opts agentrun.TurnOptions) (string, error) {
+		if opts.OnSessionID != nil {
+			opts.OnSessionID("different-session")
+		}
+		return "走错会话的回答", nil
+	}
+	if err := h.dispatch.Handle(context.Background(), unifiedUserMessage(t, "machine-1", "codex", "pinned-session", "继续")); err != nil {
+		t.Fatal(err)
+	}
+	frames := h.streamFrames(t)
+	if len(frames) == 0 || frames[len(frames)-1]["status"] != "failed" {
+		t.Fatalf("terminal frame = %+v, want failed on session mismatch", frames)
+	}
+	if items := h.sent(); len(items) != 0 {
+		t.Fatalf("fallback reply should not be sent on mismatch: %+v", items)
 	}
 }

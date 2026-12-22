@@ -57,6 +57,7 @@ type AcpTurnOptions struct {
 	Cwd                 string
 	Timeout             time.Duration
 	ResumeSessionID     string
+	StrictResume        bool
 	FsRestricted        bool
 	OnChunk             func(chunk string)
 	OnReasoningChunk    func(chunk string)
@@ -916,6 +917,7 @@ func (r *acpRunner) runStartup(cwd string) error {
 	var session interface{}
 	resumed := false
 	if r.opts.ResumeSessionID != "" {
+		var lastResumeErr string
 		for attempt := 0; attempt < acpResumeAttempts; attempt++ {
 			result, err := r.request("session/"+r.spec.Resume, map[string]interface{}{
 				"cwd": cwd, "sessionId": r.opts.ResumeSessionID, "mcpServers": []interface{}{},
@@ -926,8 +928,13 @@ func (r *acpRunner) runStartup(cwd string) error {
 				break
 			}
 			message := err.Error()
+			lastResumeErr = message
 			retryable := acpResumeRetryPattern.MatchString(message)
 			if !retryable || attempt == acpResumeAttempts-1 {
+				if r.opts.StrictResume {
+					r.startupFail(fmt.Sprintf("指定的会话 %s 无法续接：%s", r.opts.ResumeSessionID, lastResumeErr))
+					return nil
+				}
 				r.logf("acp: 续接会话 %s 失败，改为新会话（%s）", r.opts.ResumeSessionID, message)
 				break
 			}

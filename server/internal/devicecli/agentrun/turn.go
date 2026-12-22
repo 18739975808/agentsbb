@@ -39,6 +39,9 @@ type TurnOptions struct {
 	Model           string
 	SessionKey      string
 	ResumeSessionID string
+	// StrictResume means ResumeSessionID came from the caller and must be used:
+	// a missing/stale session is an error rather than a fresh session.
+	StrictResume    bool
 	Cwd             string
 	BehaviorPrompt  string
 	FsRestricted    bool
@@ -133,6 +136,7 @@ func runAgentTurn(ctx context.Context, opts TurnOptions, headless func(context.C
 		out, err := RunAcpTurn(ctx, AcpTurnOptions{
 			ExecPath: opts.ExecPath, Spec: spec, Prompt: prompt, Model: opts.Model,
 			Cwd: opts.Cwd, Timeout: opts.Timeout, ResumeSessionID: opts.ResumeSessionID,
+			StrictResume: opts.StrictResume,
 			FsRestricted: opts.FsRestricted, OnChunk: opts.OnChunk,
 			OnReasoningChunk: opts.OnReasoningChunk, OnActivity: opts.OnActivity,
 			OnSessionID: opts.OnSessionID, OnPermissionRequest: opts.OnPermissionRequest,
