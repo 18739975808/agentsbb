@@ -808,8 +808,47 @@ func TestClawAppWebLoginTicketRejectsDisabledUser(t *testing.T) {
 			testutil.JSONRequest(http.MethodPost, "/api/claw/app/web-login-ticket", map[string]string{"externalUserId": externalID}),
 			"X-App-Id", appID, "X-App-Secret", secret,
 		)).Want(http.StatusForbidden)
+	wantClawAppNoStore(t, resp)
 	body := resp.Map()
 	if body["code"] != float64(403) || body["message"] != "账号已被禁用" {
 		t.Fatalf("envelope = %v", body)
+	}
+}
+
+func TestClawAppWebLoginTicketSetsNoStoreOnSuccess(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("handler test fixture not initialised (database unavailable)")
+	}
+	h := *testHandler
+	t.Setenv("CLAW_APP_WEB_BASE_URL", "https://window.example/")
+	appID := "test-claw-ticket-ok"
+	secret := clawAppTestSecret
+	seedClawAppClient(t, appID, secret, "active", 0)
+	externalID := "ext-ticket-ok-" + time.Now().Format("150405.000000000")
+	cleanupClawAppIdentity(t, appID, externalID)
+	if _, err := h.clawAppEnsureUser(context.Background(), appID, externalID, "", ""); err != nil {
+		t.Fatalf("seed ensure user: %v", err)
+	}
+
+	resp := testutil.Call(t, h.ClawAppWebLoginTicket,
+		testutil.WithHeaders(
+			testutil.JSONRequest(http.MethodPost, "/api/claw/app/web-login-ticket", map[string]string{"externalUserId": externalID}),
+			"X-App-Id", appID, "X-App-Secret", secret,
+		)).Want(http.StatusOK)
+	wantClawAppNoStore(t, resp)
+	body := resp.Map()
+	data, _ := body["data"].(map[string]any)
+	ticket, _ := data["ticket"].(string)
+	if ticket == "" {
+		t.Fatalf("ticket response has no ticket: %s", resp.Text())
+	}
+	ticketHash := clawWebLoginTicketHash(ticket)
+	dbfx.Cleanup(t, `DELETE FROM im_web_login_sessions WHERE ticket_hash=$1`, ticketHash)
+	dbfx.Exec(t, `DELETE FROM im_web_login_sessions WHERE ticket_hash=$1`, ticketHash)
+	if got, _ := data["exchangeUrl"].(string); got != "/api/auth/web-qr/sessions/"+ticket+"/exchange" {
+		t.Fatalf("exchangeUrl = %q", got)
+	}
+	if got, _ := data["loginUrl"].(string); got != "https://window.example/?login_ticket="+ticket {
+		t.Fatalf("loginUrl = %q", got)
 	}
 }

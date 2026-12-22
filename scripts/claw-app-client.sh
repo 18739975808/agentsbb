@@ -6,6 +6,7 @@
 # secret manager or a file outside the repository. Never commit it.
 set -euo pipefail
 
+APP_ID="${APP_ID:-unihub}"
 APP_NAME="${APP_NAME:-xuangene}"
 RATE_PER_MIN="${RATE_PER_MIN:-120}"
 

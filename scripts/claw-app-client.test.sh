@@ -92,6 +92,13 @@ grep -q "UPDATE claw_app_clients" "$STUB_LOG" && fail "rollback on disabled clie
 grep -q "SELECT app_id, name, status, rate_per_min, last_used_at" "$STUB_LOG" || fail "verify missing client query"
 grep -q "FROM claw_app_identities" "$STUB_LOG" || fail "verify missing identities check"
 
+# unset APP_ID defaults to unihub instead of failing under set -u.
+: >"$STUB_LOG"
+if ! ( unset APP_ID; "$script" verify >/dev/null 2>&1 ); then
+  fail "unset APP_ID must not fail the script"
+fi
+grep -q "app_id=unihub" "$STUB_LOG" || fail "unset APP_ID must default to unihub"
+
 # invalid app id is rejected before touching psql.
 if APP_ID="Bad App" "$script" verify >/dev/null 2>&1; then
   fail "invalid APP_ID must fail"

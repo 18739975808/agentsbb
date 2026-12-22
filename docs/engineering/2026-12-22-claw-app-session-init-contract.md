@@ -118,6 +118,7 @@ HTTP 200，统一包络 `{code, message, data}`：
 - 请求体：`externalUserId`（同 §3.1 约束）；无账号时先 `clawAppEnsureUser` 再签发 5 分钟一次性票据（存 `im_web_login_sessions`，只存 sha256）。
 - 共用 §2 鉴权与 §6 应用限流（和 init 共用同一应用令牌桶）。
 - 账号 `status != 'active'` 时：`web-login-ticket` 与 `session/init` **都**返回 HTTP 403 + `{code:403, message:"账号已被禁用"}`；`session/init` 在建号后、mint 前拦截，不调融云、不写 token。测试：`TestClawAppWebLoginTicketRejectsDisabledUser`、`TestClawAppInitSessionRejectsDisabledUserBeforeMint`。
+- `web-login-ticket` 的所有响应（成功含票据 / 错误）同样带 `Cache-Control: no-store`（票据是敏感凭据）。测试：`TestClawAppWebLoginTicketSetsNoStoreOnSuccess`、`TestClawAppWebLoginTicketRejectsDisabledUser`。
 
 ## 4. 璇玑 server 接入要求（裁决 §4.2/§4.3）
 

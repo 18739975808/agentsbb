@@ -189,6 +189,8 @@ func (h *Handler) ClawAppInitSession(w http.ResponseWriter, r *http.Request) {
 // 被确认过」，已有的 exchange 接口拿到它就走完登录，不需要为犇马另写一条兑换链路
 // （多一条兑换链路 = 多一份「一次性」与过期语义要维护）。
 func (h *Handler) ClawAppWebLoginTicket(w http.ResponseWriter, r *http.Request) {
+	// Tickets are bearer-like credentials; never allow caches to store them.
+	w.Header().Set("Cache-Control", "no-store")
 	ctx := r.Context()
 	client, err := h.clawAppAuth(r)
 	if err != nil {
