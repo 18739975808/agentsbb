@@ -94,6 +94,15 @@ func BuildAgentArgs(name, prompt, model, sessionKey string, ctx *ArgvContext) []
 	case "qwen":
 		args := []string{"-p", prompt, "--output-format", "stream-json", "--include-partial-messages"}
 		args = appendIf(args, resumeID != "", "-r", resumeID)
+		// Qwen Code headless defaults to requiring approval for edits and
+		// shell commands, which hides those tools in non-interactive mode.
+		// Honour this agent's own allowFs switch: yolo when allowed, plan
+		// (read-only) when restricted.
+		if fsRestricted {
+			args = append(args, "--approval-mode", "plan")
+		} else {
+			args = append(args, "--approval-mode", "yolo")
+		}
 		return append(args, BuildModelArgs("qwen", model)...)
 	case "cursor-agent":
 		args := []string{"-p", prompt, "--output-format", "stream-json"}
