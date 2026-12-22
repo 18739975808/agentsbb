@@ -161,6 +161,133 @@ func (h *systemHandler) handleGroupCommand(ctx context.Context, msg NormalizedMe
 	}
 }
 
+// announceGroupNotice 在群内发一条持久化文本，作为建群 / 加人的入群通知。
+//
+// 融云的会话列表是「有消息才有会话」：建群和加人只改成员关系、不产生消息，
+// 于是被邀请者既收不到任何提示，会话列表里也不会出现这个群，必须等群里
+// 第一条真实消息才补出会话行。补一条文本同时解决两件事 —— 消息本身就是
+// 通知，落库、计数后所有成员的会话列表立刻出现该群，web / uniapp / App
+// 通用，不需要各端各自打补丁。
+//
+// 消息仍是 RC:TxtMsg，只在 content 里挂 __group_notice__ 信封（kind=invite），
+// 让新版 web 渲染成居中的系统气泡；老端把它当普通文本，行为不回退。
+//
+// 发送者必须是群成员（融云会校验）：建群用群主、加人用邀请者。不能用
+// system —— 它既不是群成员，web 还会过滤掉来自 system 的私聊。发布失败
+// 只记日志不回滚：群 / 成员关系已经写成功，会话列表后续靠真实消息也能
+// 补出来，重发通知是幂等无害的。
+func (h *systemHandler) announceGroupNotice(ctx context.Context, fromUserID, groupID, text string) {
+	if h.client == nil || fromUserID == "" || groupID == "" || text == "" {
+		return
+	}
+	content := encodeGroupNoticeTextContent(text, groupNoticeEnvelope{
+		Kind:       "invite",
+		GroupID:    groupID,
+		OperatorID: fromUserID,
+	})
+	if _, err := h.client.sendGroupMessage(ctx, fromUserID, groupID, objectNameText, content); err != nil {
+		h.logger.Warn("rongcloud: group notice publish failed",
+			"group_id", groupID, "from_user_id", fromUserID, "error", err)
+	}
+}
+
+// groupMemberDisplayName 尽力取一个融云 id 的展示名：真人资料（claw_im_users）优先，
+// 其次镜像 rongcloud_user（agent 节点/老账号），都查不到就返回 id 本身。
+// 通知文案里用它，比裸融云 id 可读；查询失败一律静默降级，不影响移除主流程。
+func (h *systemHandler) groupMemberDisplayName(ctx context.Context, userID string) string {
+	userID = strings.TrimSpace(userID)
+	if userID == "" || h.queries == nil {
+		return userID
+	}
+	if h.humanProfiles != nil {
+		if profiles, err := h.humanProfiles(ctx, []string{userID}); err == nil {
+			if profile := profiles[userID]; strings.TrimSpace(profile.nickname) != "" {
+				return strings.TrimSpace(profile.nickname)
+			}
+		}
+	}
+	if user, err := h.queries.GetRongCloudUserByRongCloudID(ctx, userID); err == nil && user.Name.Valid {
+		if name := strings.TrimSpace(user.Name.String); name != "" {
+			return name
+		}
+	}
+	return userID
+}
+
+// announceMemberRemoved 在成员被移除成功后发两条系统通知：
+//
+//   - 给被移除者 A 一条**私聊**（kind=removed_self）。他被踢后已不在群里，群消息
+//     到不了他，只有私聊能把「您已被 XXX 移除群聊」送达到他那一端；前端据此把
+//     那条群会话切成只读、插入系统气泡、不再收新消息。
+//   - 给群里其余人一条**群消息**（kind=removed_other），显示「XXX 将 YYY 移出了群聊」。
+//
+// 两条都 best-effort：移除是既成事实，通知失败只记日志，绝不回滚。
+// 发送者用群主本人（融云会校验发送者身份，且 web 会过滤 system 的私聊）。
+func (h *systemHandler) announceMemberRemoved(ctx context.Context, ownerID, groupID, memberID, operatorName, targetName string) {
+	if h.client == nil || ownerID == "" || groupID == "" || memberID == "" {
+		return
+	}
+	if operatorName == "" {
+		operatorName = ownerID
+	}
+	if targetName == "" {
+		targetName = memberID
+	}
+
+	// 1) 被移除者本人：私聊。文案按「你」的视角写，老端读到就是一句清楚的人话。
+	//
+	// 发送者刻意用平台系统账号而不是群主：web 会话列表会过滤来自 system 的会话
+	// （isSystemAccount），否则 A 的会话列表会凭空多出一条「和群主的私聊」。
+	// 新版 web 仍从消息里的 __group_notice__ 信封认出它，把通知落回那条群会话。
+	selfText := fmt.Sprintf("您已被 %s 移出群聊", operatorName)
+	selfContent := encodeGroupNoticeTextContent(selfText, groupNoticeEnvelope{
+		Kind:         "removed_self",
+		GroupID:      groupID,
+		OperatorID:   ownerID,
+		OperatorName: operatorName,
+	})
+	if _, err := h.client.sendPrivateMessage(ctx, "system", memberID, objectNameText, selfContent); err != nil {
+		h.logger.Warn("rongcloud: member removed self notice failed",
+			"group_id", groupID, "member_id", memberID, "error", err)
+	}
+
+	// 2) 群内其余成员。
+	otherText := fmt.Sprintf("%s 将 %s 移出了群聊", operatorName, targetName)
+	otherContent := encodeGroupNoticeTextContent(otherText, groupNoticeEnvelope{
+		Kind:         "removed_other",
+		GroupID:      groupID,
+		OperatorID:   ownerID,
+		OperatorName: operatorName,
+		TargetName:   targetName,
+	})
+	if _, err := h.client.sendGroupMessage(ctx, ownerID, groupID, objectNameText, otherContent); err != nil {
+		h.logger.Warn("rongcloud: member removed group notice failed",
+			"group_id", groupID, "member_id", memberID, "error", err)
+	}
+}
+
+// announceGroupDismiss 在解散群之前往群里发一条自定义 group_dismissed 消息。
+//
+// 融云的 /group/dismiss.json 只删群关系，既不向 SDK 推 RC:GrpNtf，也不删成员本地
+// 会话（官方明确："解散后客户端仍可查看已保存到本地的群组历史消息"）。于是解散后
+// 所有成员的 web 会话列表照旧显示这个群，直到手动刷新触发 getMyGroups 才被摘掉。
+// 这条消息让在线成员收到即按 groupId 清理会话；离线的成员下次登录仍靠成员门禁兜底。
+//
+// 两条硬约束：
+//   - 必须在 dismissGroup 之前发 —— 群一旦解散就再也发不进去了；
+//   - 发送者必须是群成员（融云会校验），这里用群主本人，不能用 system。
+//
+// 发布失败只记日志不回滚：群已解散是既成事实，重发通知无意义，不能因此回包失败。
+func (h *systemHandler) announceGroupDismiss(ctx context.Context, fromUserID, groupID string) {
+	if h.client == nil || fromUserID == "" || groupID == "" {
+		return
+	}
+	if _, err := h.client.sendGroupMessage(ctx, fromUserID, groupID, objectNameGroupDismissed, encodeGroupDismissedContent(groupID)); err != nil {
+		h.logger.Warn("rongcloud: group dismiss notice publish failed",
+			"group_id", groupID, "from_user_id", fromUserID, "error", err)
+	}
+}
+
 func (h *systemHandler) handleGroupCreate(ctx context.Context, msg NormalizedMessage, cmd CommandContent) error {
 	groupName := strings.TrimSpace(getString(cmd.Params, "groupName"))
 	if groupName == "" {
@@ -280,6 +407,10 @@ func (h *systemHandler) handleGroupCreate(ctx context.Context, msg NormalizedMes
 	}); err != nil {
 		h.logger.Error("rongcloud: group mirror save", "error", err, "group_id", groupID)
 	}
+
+	// 建群只写成员关系、不产生消息；补一条持久化入群通知，让被邀请者的会话
+	// 列表立刻出现该群，而不是等第一条真实消息才补出会话行。
+	h.announceGroupNotice(ctx, ownerID, groupID, fmt.Sprintf("群聊「%s」已创建，欢迎加入", groupName))
 
 	h.logger.Info("rongcloud: group created",
 		"group_id", groupID, "owner_id", ownerID, "members", len(userIDs))

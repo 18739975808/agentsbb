@@ -93,6 +93,10 @@ func (h *systemHandler) handleGroupAddMember(ctx context.Context, msg Normalized
 		h.logger.Error("rongcloud: group mirror add members", "error", err, "group_id", groupID)
 	}
 
+	// 与建群同理：加人只改成员关系，补一条通知让新加入者的会话列表立刻
+	// 出现该群，并让群内其他人看到「有新成员加入」。
+	h.announceGroupNotice(ctx, senderID, groupID, "有新成员加入群聊")
+
 	data := map[string]interface{}{
 		"groupId":    groupID,
 		"userIds":    joinable,
@@ -144,6 +148,14 @@ func (h *systemHandler) handleGroupRemoveMember(ctx context.Context, msg Normali
 	if err := h.groupMirror.RemoveMember(ctx, groupID, memberID); err != nil {
 		h.logger.Error("rongcloud: group mirror remove member", "error", err, "group_id", groupID, "user_id", memberID)
 	}
+
+	// 移除成功后补两条系统通知（best-effort，失败不回滚）：
+	//   - 被移除者本人一条私聊「您已被 XXX 移出群聊」——他被踢后收不到群消息；
+	//   - 群内其余人一条群消息「XXX 将 YYY 移出了群聊」。
+	// 操作者就是群主本人（msg.FromUserID 已在上文校验 == ownerID）。
+	operatorName := h.groupMemberDisplayName(ctx, ownerID)
+	targetName := h.groupMemberDisplayName(ctx, memberID)
+	h.announceMemberRemoved(ctx, ownerID, groupID, memberID, operatorName, targetName)
 
 	h.logger.Info("rongcloud: group member removed", "group_id", groupID, "user_id", memberID)
 	return h.sendWebOK(ctx, msg, cmd, map[string]interface{}{
@@ -576,6 +588,9 @@ func (h *systemHandler) handleGroupDismiss(ctx context.Context, msg NormalizedMe
 		h.logger.Error("rongcloud: group mirror dismiss", "error", err, "group_id", groupID)
 		return h.sendWebError(ctx, msg, cmd, 503, "group service is unavailable")
 	}
+	// 必须在 dismissGroup 之前发：群一旦解散就再发不进去了。这条通知让所有在线
+	// 成员立刻摘掉本地残留会话，不必等刷新时的 getMyGroups 门禁。
+	h.announceGroupDismiss(ctx, senderID, groupID)
 	if err := h.client.dismissGroup(ctx, groupID, senderID); err != nil {
 		h.logger.Warn("rongcloud: group dismiss", "error", err, "group_id", groupID)
 	}

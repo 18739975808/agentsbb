@@ -72,6 +72,11 @@ type NodeService struct {
 	// regenerated during this change), so the projection is read/written with
 	// plain SQL. Guarded by mu; set through SetClaimDB.
 	claimDB db.DBTX
+	// unifiedAccount 打开单账号身份模型：设备端所有 agent（含 ops）复用
+	// 认领用户的 claw_im_users.rongcloud_token 登录融云，消息按 envelope 里的
+	// machineId/agent/sessionId 路由，不再每台机器每个 agent 各开一个账号。
+	// 默认关闭，保持旧设备端行为；通过 SetUnifiedAccountEnabled 打开。
+	unifiedAccount atomic.Bool
 }
 
 func NewNodeService(queries *db.Queries, client *rongcloudAPIClient, box *secretbox.Box, logger *slog.Logger) *NodeService {
@@ -90,6 +95,57 @@ func (s *NodeService) SetPerAgentOpsEnabled(enabled bool) {
 // PerAgentOpsEnabled 报告当前是否仍为每个 agent 单独建运维账号。
 func (s *NodeService) PerAgentOpsEnabled() bool {
 	return s.perAgentOpsEnabled.Load()
+}
+
+// SetUnifiedAccountEnabled 打开/关闭单账号身份模型。服务端启动期调用。
+func (s *NodeService) SetUnifiedAccountEnabled(enabled bool) {
+	s.unifiedAccount.Store(enabled)
+}
+
+// UnifiedAccountEnabled 报告是否启用单账号身份模型。
+func (s *NodeService) UnifiedAccountEnabled() bool {
+	return s.unifiedAccount.Load()
+}
+
+// sharedUserToken 返回机器认领用户（claw_im_users）的融云登录凭据。
+// 融云 id 就是 user_id 本身，token 取 claw_im_users.rongcloud_token。
+// 认领缺失或 token 为空时返回 ok=false，调用方退回按 agent 独立账号。
+func (s *NodeService) sharedUserToken(ctx context.Context, machineNode db.RongcloudNode) (userID, token string, ok bool) {
+	dbtx := s.claimStore()
+	if dbtx == nil {
+		return "", "", false
+	}
+	if machineNode.ClaimedByUserID.Valid {
+		userID = strings.TrimSpace(machineNode.ClaimedByUserID.String)
+	}
+	if userID == "" {
+		// 机器主节点的 claimed_by_user_id 历史/常规配对路径并不写入，
+		// 真正的归属投影落在同机的 agent 节点上（bind 时逐个 SetNodeClaim）。
+		// 从同机任一已认领节点反查认领用户。
+		machineID := strings.TrimSpace(machineNode.MachineID)
+		if machineID == "" {
+			machineID = strings.TrimPrefix(machineNode.RongcloudUserID, "rc_node_")
+		}
+		if machineID != "" {
+			var claimed string
+			if err := dbtx.QueryRow(ctx,
+				`SELECT COALESCE(claimed_by_user_id, '') FROM rongcloud_node
+				  WHERE machine_id = $1 AND claimed_by_user_id IS NOT NULL AND btrim(claimed_by_user_id) <> ''
+				  ORDER BY updated_at DESC LIMIT 1`,
+				machineID).Scan(&claimed); err == nil {
+				userID = strings.TrimSpace(claimed)
+			}
+		}
+	}
+	if userID == "" {
+		return "", "", false
+	}
+	var stored string
+	query := "SELECT COALESCE(rongcloud_token, '') FROM claw_im_users WHERE user_id = $1 AND status = 'active'"
+	if err := dbtx.QueryRow(ctx, query, userID).Scan(&stored); err != nil || strings.TrimSpace(stored) == "" {
+		return "", "", false
+	}
+	return userID, strings.TrimSpace(stored), true
 }
 
 // heartbeatTTL is how long a device heartbeat stays fresh before the node is
@@ -399,12 +455,18 @@ func (s *NodeService) Register(ctx context.Context, params NodeRegisterParams) (
 	rcUserID := fmt.Sprintf("rc_node_%s", machineIdentityKey(params.MacAddress))
 	// 机器主节点同样要带默认头像：它虽然在好友列表里隐藏，但会话/群成员里仍会
 	// 出现，空头像会让各端各自兜底出不同的图。
-	token, err := s.client.getUserToken(ctx, rcUserID, params.Name, DefaultUserPortrait())
-	if err != nil {
-		return NodeRegisterResult{}, fmt.Errorf("rongcloud: getUserToken: %w", err)
+	// 单账号模式：不再在融云为每台机器注册独立账号（会占融云用户名额）；
+	// 机器节点只保留本地行用于设备控制与归属，IM 连接一律复用用户账号。
+	token := ""
+	var err error
+	if !s.unifiedAccount.Load() {
+		token, err = s.client.getUserToken(ctx, rcUserID, params.Name, DefaultUserPortrait())
+		if err != nil {
+			return NodeRegisterResult{}, fmt.Errorf("rongcloud: getUserToken: %w", err)
+		}
 	}
 	encToken := ""
-	if s.box != nil {
+	if s.box != nil && token != "" {
 		sealed, err := s.box.Seal([]byte(token))
 		if err != nil {
 			return NodeRegisterResult{}, fmt.Errorf("rongcloud: encrypt token: %w", err)
@@ -420,10 +482,12 @@ func (s *NodeService) Register(ctx context.Context, params NodeRegisterParams) (
 		return NodeRegisterResult{}, fmt.Errorf("rongcloud: lookup user: %w", err)
 	}
 	if err == nil {
-		_, _ = s.queries.UpdateRongCloudUserToken(ctx, db.UpdateRongCloudUserTokenParams{
-			ID:             rcUser.ID,
-			TokenEncrypted: pgText(encToken),
-		})
+		if encToken != "" {
+			_, _ = s.queries.UpdateRongCloudUserToken(ctx, db.UpdateRongCloudUserTokenParams{
+				ID:             rcUser.ID,
+				TokenEncrypted: pgText(encToken),
+			})
+		}
 	} else {
 		rcUser, err = s.queries.CreateRongCloudUser(ctx, db.CreateRongCloudUserParams{
 			WorkspaceID:     params.WorkspaceID,
@@ -1745,6 +1809,11 @@ type MachineAgentCredential struct {
 	// agent 的融云 id（"<agentRC>"，本行 rc 为 "<agentRC>_ops"）。supervisor
 	// 据此为每个 agent 各起一个 ops 子进程；空串 = 机器级 ops（全机共享）。
 	OpsFor string `json:"opsFor,omitempty"`
+	// MachineID 是设备机器 id；单账号模式下消息按它 + Agent 路由。
+	MachineID string `json:"machineId,omitempty"`
+	// UnifiedAccount 为真时 RongCloudUser/Token 是用户共享账号，进程需按
+	// 消息 envelope 过滤 machineId/agent。
+	UnifiedAccount bool `json:"unifiedAccount,omitempty"`
 }
 
 // BindAgents materialises the user's check-box selection: every selected
@@ -1877,7 +1946,16 @@ func (s *NodeService) bindAgentsToMachine(ctx context.Context, machineNode db.Ro
 		// 账号重复绑定 / 无旧 owner 时是 no-op + 幂等建边，行为与之前一致。
 		// 好友边与投影的读写都是 best-effort，失败只记日志，不阻断绑定。
 		if ownerRongCloudID != "" && agent != OpsAgentType && binding.RongcloudUserID != "" {
-			s.setNodeOwner(ctx, binding.RongcloudUserID, ownerRongCloudID)
+			if s.unifiedAccount.Load() {
+				// 单账号模式：agent 不再以独立融云账号加好友，只维护本地归属投影。
+				if err := s.SetNodeClaim(ctx, binding.RongcloudUserID, ownerRongCloudID); err != nil &&
+					!errors.Is(err, ErrNodeClaimStoreUnavailable) {
+					s.log().Warn("rongcloud: sync node claim after bind failed",
+						"owner", ownerRongCloudID, "node_rc", binding.RongcloudUserID, "error", err)
+				}
+			} else {
+				s.setNodeOwner(ctx, binding.RongcloudUserID, ownerRongCloudID)
+			}
 		}
 		results = append(results, BoundAgentResult{Agent: agent, NodeID: binding.NodeID})
 	}
@@ -2259,12 +2337,18 @@ func (s *NodeService) ensureAgentNodeWithRC(ctx context.Context, machineNode db.
 		name = OpsNodeDisplayName(rcUserID)
 	}
 	portrait := DefaultAgentNodePortrait(agent)
-	token, err := s.client.getUserToken(ctx, rcUserID, name, portrait)
-	if err != nil {
-		return agentNodeBinding{}, fmt.Errorf("getUserToken: %w", err)
+	// 单账号模式：agent 不再各自注册融云用户（每个都会占用一个融云名额），
+	// 只落本地节点行用于设备管理 / 权限 / 路由标识；IM 连接统一用用户账号。
+	token := ""
+	var err error
+	if !s.unifiedAccount.Load() {
+		token, err = s.client.getUserToken(ctx, rcUserID, name, portrait)
+		if err != nil {
+			return agentNodeBinding{}, fmt.Errorf("getUserToken: %w", err)
+		}
 	}
 	encToken := ""
-	if s.box != nil {
+	if s.box != nil && token != "" {
 		sealed, err := s.box.Seal([]byte(token))
 		if err != nil {
 			return agentNodeBinding{}, fmt.Errorf("encrypt token: %w", err)
@@ -2307,7 +2391,7 @@ func (s *NodeService) ensureAgentNodeWithRC(ctx context.Context, machineNode db.
 					"rc_user", rcUserID, "error", err)
 			}
 		}
-		if wantName != "" {
+		if wantName != "" && !s.unifiedAccount.Load() {
 			if _, err := s.client.refreshUser(ctx, rcUserID, wantName, wantPortrait); err != nil {
 				s.logger.Warn("rongcloud: refresh agent profile on rebind failed",
 					"rc_user", rcUserID, "error", err)
@@ -2493,6 +2577,13 @@ func (s *NodeService) MachineAgentCredentials(ctx context.Context, machineNodeID
 			chosenOpsRC = chosen.RongcloudUserID
 		}
 	}
+	// 单账号模式：解析认领用户的共享凭据。拿得到就给所有 agent 下发同一个
+	// 账号；拿不到（未认领/用户无 token）时退回每个 agent 独立账号，保证
+	// 老设备与老会话继续可用。
+	sharedUserID, sharedToken, hasShared := "", "", false
+	if s.unifiedAccount.Load() {
+		sharedUserID, sharedToken, hasShared = s.sharedUserToken(ctx, machineNode)
+	}
 	// 被挑中的那一个运维节点如果拿不到凭据，必须留下痕迹：此前这里是静默
 	// continue，线上表现成「运维进程根本没起来」，日志里一个字都没有
 	// （2026-11-16 排查耗掉半小时）。token/secret 解不开是换过 secretbox key
@@ -2513,20 +2604,23 @@ func (s *NodeService) MachineAgentCredentials(ctx context.Context, machineNodeID
 		if n.AiType.String == OpsAgentType && chosenOpsRC != "" && n.RongcloudUserID != chosenOpsRC {
 			continue
 		}
-		rcUser, err := s.queries.GetRongCloudUserByRongCloudID(ctx, n.RongcloudUserID)
-		if err != nil || !rcUser.TokenEncrypted.Valid || s.box == nil {
-			logSkip(n.RongcloudUserID, "rongcloud user row or token missing")
-			continue
-		}
-		tokenSealed, err := base64.StdEncoding.DecodeString(rcUser.TokenEncrypted.String)
-		if err != nil {
-			logSkip(n.RongcloudUserID, "token is not base64")
-			continue
-		}
-		token, err := s.box.Open(tokenSealed)
-		if err != nil {
-			logSkip(n.RongcloudUserID, "token cannot be decrypted")
-			continue
+		var token []byte
+		if !hasShared {
+			rcUser, err := s.queries.GetRongCloudUserByRongCloudID(ctx, n.RongcloudUserID)
+			if err != nil || !rcUser.TokenEncrypted.Valid || s.box == nil {
+				logSkip(n.RongcloudUserID, "rongcloud user row or token missing")
+				continue
+			}
+			tokenSealed, err := base64.StdEncoding.DecodeString(rcUser.TokenEncrypted.String)
+			if err != nil {
+				logSkip(n.RongcloudUserID, "token is not base64")
+				continue
+			}
+			token, err = s.box.Open(tokenSealed)
+			if err != nil {
+				logSkip(n.RongcloudUserID, "token cannot be decrypted")
+				continue
+			}
 		}
 		device, err := s.queries.GetRongCloudDeviceByNodeID(ctx, n.ID)
 		if err != nil || !device.CredentialID.Valid || !device.CredentialSecretEncrypted.Valid {
@@ -2550,6 +2644,14 @@ func (s *NodeService) MachineAgentCredentials(ctx context.Context, machineNodeID
 			Token:         string(token),
 			CredentialID:  device.CredentialID.String,
 			DeviceSecret:  string(deviceSecret),
+			MachineID:     machineID,
+		}
+		if hasShared {
+			// 用户、各机器上的 agent 与 ops 全部使用同一个用户账号登录；
+			// 区分谁是谁靠消息 envelope 的 machineId + agent + sessionId。
+			cred.RongCloudUser = sharedUserID
+			cred.Token = sharedToken
+			cred.UnifiedAccount = true
 		}
 		if n.AiType.String == OpsAgentType {
 			if owner, perAgent := classifyOpsRCUser(n.RongcloudUserID, agentRCs); perAgent {
