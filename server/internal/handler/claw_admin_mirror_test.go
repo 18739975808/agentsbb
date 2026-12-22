@@ -321,7 +321,7 @@ func mirrorFakeGitHub(t *testing.T, gate chan struct{}) *httptest.Server {
 	tag := "agentsbb-v9.8.7"
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.URL.Path == "/repos/clawmessenger/agentsbb/releases/latest":
+		case r.URL.Path == "/repos/clawmessenger/agentsbb-cli/releases/latest":
 			type asset struct {
 				Name               string `json:"name"`
 				BrowserDownloadURL string `json:"browser_download_url"`

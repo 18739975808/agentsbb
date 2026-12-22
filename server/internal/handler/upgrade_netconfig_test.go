@@ -195,12 +195,12 @@ func TestClawUpgradeNetSettingsTrimsTrailingSlashFromDB(t *testing.T) {
 // base 带尾斜杠 / 不带，tag 与资产名都要落在正确位置；仓库必须是新名。
 func TestClawUpgradeAssetURLWithBase(t *testing.T) {
 	got := clawUpgradeAssetURLWithBase("https://ghfast.top/https://github.com/", "agentsbb-v1.4.0", "agentsbb-windows-x64.exe")
-	want := "https://ghfast.top/https://github.com/clawmessenger/agentsbb/releases/download/agentsbb-v1.4.0/agentsbb-windows-x64.exe"
+	want := "https://ghfast.top/https://github.com/clawmessenger/agentsbb-cli/releases/download/agentsbb-v1.4.0/agentsbb-windows-x64.exe"
 	if got != want {
 		t.Fatalf("asset URL = %q, want %q", got, want)
 	}
 	got = clawUpgradeAssetURLWithBase("https://github.com", "clawmessenger-v1.3.33", "clawmessenger-windows-x64.exe")
-	want = "https://github.com/clawmessenger/agentsbb/releases/download/clawmessenger-v1.3.33/clawmessenger-windows-x64.exe"
+	want = "https://github.com/clawmessenger/agentsbb-cli/releases/download/clawmessenger-v1.3.33/clawmessenger-windows-x64.exe"
 	if got != want {
 		t.Fatalf("legacy tag/asset 也要能用新仓库拼: %q, want %q", got, want)
 	}

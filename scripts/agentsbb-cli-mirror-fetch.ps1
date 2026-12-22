@@ -42,8 +42,8 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-# 发布仓库地址属于 git remote 事务，改名期保持原值（见 RELEASES_REPO 白名单）。
-$repo = 'clawmessenger/agentsbb'
+# CLI 已拆分为独立仓库，Release 资产从 agentsbb-cli 仓库拉取。
+$repo = 'clawmessenger/agentsbb-cli'
 $defaultAssets = @(
   'agentsbb-windows-x64.exe',
   'agentsbb-windows-x64-daemon-scripts.zip',

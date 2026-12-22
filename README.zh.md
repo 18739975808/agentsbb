@@ -50,7 +50,7 @@
 
 - apps/：Web、桌面端与文档站点等前端应用
 - server/：Go 后端服务（REST、WebSocket 与设备/讨论能力）
-- packages/agentsbb-cli/：设备端 CLI（agentsbb / clawmessenger）
+- 设备端 CLI（agentsbb / clawmessenger）：已拆分到独立仓库 https://github.com/clawmessenger/agentsbb-cli
 - packages/：共享 UI、插件 SDK 等公共包
 - docker/、deploy/：自托管与部署配置
 

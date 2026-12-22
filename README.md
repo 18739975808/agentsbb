@@ -50,7 +50,7 @@ See the [CLI and daemon guide](CLI_AND_DAEMON.md) and the online [Guide](https:/
 
 - apps/: web, desktop and documentation front-end apps
 - server/: Go backend services (REST, WebSocket, device and discussion capabilities)
-- packages/agentsbb-cli/: device CLI (agentsbb / clawmessenger)
+- device CLI (agentsbb / clawmessenger): separate repository at https://github.com/clawmessenger/agentsbb-cli
 - packages/: shared UI, plugin SDK and other common packages
 - docker/, deploy/: self-hosting and deployment configuration
 
