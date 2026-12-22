@@ -548,20 +548,46 @@ func unihubDeviceUserID(accessToken string) (string, error) {
 	return out.User.ID, nil
 }
 
-// unihubDevicePost 调 unihub Device API 的 POST 接口，回传原始 JSON 与状态码。
 // clawUnifiedRongToken 为目标本地用户取融云 token：优先复用库内已存值（多端
 // 共享登录态）；缺失才向融云申请并回写。
-// 融云接口偶发超时/5xx（曾出现「登录成功，但获取IM Token失败」的瞬时失败）：
-// 单次请求加 8s 超时，失败重试一次，且把真实错误写日志（clawResolveLoginToken
-// 会静默吞掉 mint 错误，线上无从排查）。getToken 对同一 userId 幂等，重试安全。
-func (h *Handler) clawUnifiedRongToken(ctx context.Context, user clawAppUser) string {
+// 融云接口偶发超时/5xx 时单次请求加 8s 超时、重试一次。若融云明确返回
+// 「user is logout.」（该 userId 已被注销，常见于管理员删除账号之后再次登录），
+// 重试同一 id 没有意义：为该外部身份换发下一代本地 user_id（=新融云 userId）
+// 并迁移映射，再用新 id 取 token。返回的 user 可能是换发后的新用户。
+func (h *Handler) clawUnifiedRongToken(ctx context.Context, user clawAppUser) (clawAppUser, string) {
 	if existing := strings.TrimSpace(user.RCToken); existing != "" {
-		return existing
+		return user, existing
 	}
+	token, err := h.mintClawUnifiedRongToken(ctx, user)
+	if token != "" {
+		user.RCToken = token
+		return user, token
+	}
+	if errors.Is(err, errClawRongUserDeactivated) {
+		rotated, rErr := h.rotateClawUserAfterDeactivatedIM(ctx, user)
+		if rErr != nil {
+			slog.Error("unified login: rotate user id after rongcloud deactivation failed", "userId", user.UserID, "error", rErr)
+			return user, ""
+		}
+		slog.Warn("unified login: rotated user id for deactivated rongcloud account",
+			"oldUserId", user.UserID, "newUserId", rotated.UserID)
+		token, err = h.mintClawUnifiedRongToken(ctx, rotated)
+		if token != "" {
+			rotated.RCToken = token
+			return rotated, token
+		}
+		return rotated, ""
+	}
+	return user, ""
+}
+
+// mintClawUnifiedRongToken 单次取 token（含瞬时失败重试）；错误原样返回给
+// clawUnifiedRongToken 判断是否需要换发 userId。
+func (h *Handler) mintClawUnifiedRongToken(ctx context.Context, user clawAppUser) (string, error) {
 	rc := h.clawRong(ctx)
 	if rc == nil {
 		slog.Warn("unified login: rongcloud not configured", "userId", user.UserID)
-		return ""
+		return "", errors.New("rongcloud not configured")
 	}
 	name := clawRongDisplayName(user.Nickname, user.Username)
 	var lastErr error
@@ -574,16 +600,19 @@ func (h *Handler) clawUnifiedRongToken(ctx context.Context, user clawAppUser) st
 			if _, dbErr := h.DB.Exec(ctx, "UPDATE claw_im_users SET rongcloud_token=$1 WHERE user_id=$2", token, user.UserID); dbErr != nil {
 				slog.Warn("unified login: persist rongcloud token failed", "userId", user.UserID, "error", dbErr)
 			}
-			return token
+			return token, nil
 		}
 		if err == nil {
 			err = errors.New("rongcloud returned empty token")
 		}
 		lastErr = err
 		slog.Warn("unified login: mint rongcloud token failed", "userId", user.UserID, "attempt", attempt, "error", err)
+		if errors.Is(err, errClawRongUserDeactivated) {
+			break
+		}
 	}
 	slog.Error("unified login: rongcloud token unavailable after retries", "userId", user.UserID, "error", lastErr)
-	return ""
+	return "", lastErr
 }
 
 // unihubDevicePost 调 unihub Device API 的 POST 接口，回传原始 JSON 与状态码。

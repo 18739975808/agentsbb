@@ -372,6 +372,29 @@ func takeUnifiedPendingLogin(id string) (unifiedPendingLogin, bool) {
 	return p, true
 }
 
+// peekUnifiedPendingLogin 只读待确认登录，不消费；配合 deleteUnifiedPendingLogin
+// 在 completeUnifiedDeviceLogin 成功后才删除，让登录失败（如换 userId 重试、
+// 融云瞬时失败）时用户还能用同一 authorizationId 重试或切换另一个身份。
+func peekUnifiedPendingLogin(id string) (unifiedPendingLogin, bool) {
+	unifiedPendingMu.Lock()
+	defer unifiedPendingMu.Unlock()
+	p, ok := unifiedPendingMap[id]
+	if !ok {
+		return unifiedPendingLogin{}, false
+	}
+	if time.Now().After(p.ExpiresAt) {
+		delete(unifiedPendingMap, id)
+		return unifiedPendingLogin{}, false
+	}
+	return p, true
+}
+
+func deleteUnifiedPendingLogin(id string) {
+	unifiedPendingMu.Lock()
+	defer unifiedPendingMu.Unlock()
+	delete(unifiedPendingMap, id)
+}
+
 func (h *Handler) saveUnihubAccountToken(ctx context.Context, clawUserID, accountID, accessToken string, expiresAt time.Time) error {
 	box := unihubTokenBox()
 	if box == nil {
@@ -488,23 +511,31 @@ func respondUnifiedAccountChoiceWithAuthID(w http.ResponseWriter, out unihubDevi
 
 // completeUnifiedDeviceLogin 在拿到设备 accessToken 后完成本地登录：
 // 查 unihub 用户 → 本地幂等建号/取号 → 保存身份与加密令牌 → 签融云 token。
-func (h *Handler) completeUnifiedDeviceLogin(w http.ResponseWriter, r *http.Request, accessToken string, accountsHint []unihubAccount, extraTokens map[string]string) {
+func (h *Handler) completeUnifiedDeviceLogin(w http.ResponseWriter, r *http.Request, accessToken string, accountsHint []unihubAccount, extraTokens map[string]string) bool {
 	ctx := r.Context()
 	info, err := unihubDeviceSession(accessToken)
 	if err != nil {
 		slog.Warn("unified login: device session lookup", "error", err)
 		clawJSON(w, 502, 502, "登录失败，请稍后重试", nil)
-		return
+		return false
 	}
 	user, err := h.clawAppEnsureUser(ctx, unifiedAppID, info.UserID, "", "")
 	if err != nil {
 		slog.Error("unified login: ensure user", "unihubUserID", info.UserID, "error", err)
 		clawJSON(w, 500, 500, "登录失败，请稍后重试", nil)
-		return
+		return false
 	}
 	if user.Status != "active" {
 		clawJSON(w, 403, 403, "账户已被禁用", nil)
-		return
+		return false
+	}
+	// 先取 IM token：若旧 userId 在融云侧已被注销（管理员删除账号过），这里
+	// 会自动换发下一代 userId 并迁移映射再重试。成功后再把会话/令牌落到最终
+	// user_id 上，失败时不写半截会话。
+	user, token := h.clawUnifiedRongToken(ctx, user)
+	if token == "" {
+		clawJSON(w, 500, 500, "登录成功，但获取IM Token失败", nil)
+		return false
 	}
 	accounts := normalizeAccountList(accountsHint)
 	kind, name := "personal", "个人账户"
@@ -567,11 +598,6 @@ func (h *Handler) completeUnifiedDeviceLogin(w http.ResponseWriter, r *http.Requ
 	if snap, ok := unihubDeviceStoreSnapshot(accessToken); ok {
 		h.syncUnifiedPlanTier(ctx, user.UserID, snap.TierID)
 	}
-	token := h.clawUnifiedRongToken(ctx, user)
-	if token == "" {
-		clawJSON(w, 500, 500, "登录成功，但获取IM Token失败", nil)
-		return
-	}
 	clawJSON(w, 200, 200, "登录成功", map[string]interface{}{
 		"username":    user.Username,
 		"nickname":    user.Nickname,
@@ -582,6 +608,7 @@ func (h *Handler) completeUnifiedDeviceLogin(w http.ResponseWriter, r *http.Requ
 			"accountId": info.AccountID, "accountKind": kind, "accountName": name,
 		},
 	})
+	return true
 }
 
 // ClawUnifiedAuthorize POST /api/auth/unified/authorize
@@ -611,7 +638,7 @@ func (h *Handler) ClawUnifiedAuthorize(w http.ResponseWriter, r *http.Request) {
 	}
 	// 密码登录阶段已为全部身份预取令牌（transactionId 即 authorizationId）：
 	// 直接取所选身份的令牌完成登录，并保存全部身份令牌。
-	if pending, ok := takeUnifiedPendingLogin(authID); ok {
+	if pending, ok := peekUnifiedPendingLogin(authID); ok {
 		found := false
 		for _, a := range pending.Accounts {
 			if a.ID == accountID {
@@ -627,7 +654,9 @@ func (h *Handler) ClawUnifiedAuthorize(w http.ResponseWriter, r *http.Request) {
 			clawJSON(w, 409, 409, "unihub_relogin_required", nil)
 			return
 		}
-		h.completeUnifiedDeviceLogin(w, r, tok, pending.Accounts, pending.Tokens)
+		if h.completeUnifiedDeviceLogin(w, r, tok, pending.Accounts, pending.Tokens) {
+			deleteUnifiedPendingLogin(authID)
+		}
 		return
 	}
 	status, raw, err := unihubDevicePost("/api/device/native/authorize", map[string]interface{}{

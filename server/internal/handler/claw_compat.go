@@ -169,6 +169,11 @@ func (c *clawRongClient) post(ctx context.Context, path string, form url.Values)
 	return io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 }
 
+// errClawRongUserDeactivated 融云 /user/getToken.json 返回 1002 "user is logout."
+// 表示该 userId 已被注销（例如管理员删除账号时调了 deactivate），注销后该 id
+// 无法再取 token；调用方需要为该用户换发一个新的融云 userId。
+var errClawRongUserDeactivated = errors.New("rongcloud user deactivated (user is logout)")
+
 func (c *clawRongClient) getUserToken(ctx context.Context, userID, name, portraitURI string) (string, error) {
 	form := url.Values{}
 	form.Set("userId", userID)
@@ -181,14 +186,18 @@ func (c *clawRongClient) getUserToken(ctx context.Context, userID, name, portrai
 		return "", err
 	}
 	var out struct {
-		Code  int    `json:"code"`
-		Token string `json:"token"`
+		Code         int    `json:"code"`
+		Token        string `json:"token"`
+		ErrorMessage string `json:"errorMessage"`
 	}
 	if err := json.Unmarshal(body, &out); err != nil {
 		return "", fmt.Errorf("rongcloud response: %.120s", body)
 	}
 	if out.Code != 200 {
-		return "", fmt.Errorf("rongcloud code %d", out.Code)
+		if out.Code == 1002 && strings.Contains(strings.ToLower(out.ErrorMessage), "logout") {
+			return "", errClawRongUserDeactivated
+		}
+		return "", fmt.Errorf("rongcloud code %d: %s", out.Code, out.ErrorMessage)
 	}
 	return out.Token, nil
 }

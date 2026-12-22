@@ -732,36 +732,41 @@ func (h *Handler) ClawAdminDeleteUser(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	stmts := []string{
-		`DELETE FROM claw_im_user_quota WHERE user_id = $1`,
-		`DELETE FROM claw_lobster WHERE user_id = $1`,
-		`UPDATE rongcloud_node SET claimed_by_user_id = NULL WHERE claimed_by_user_id = $1`,
-		`DELETE FROM im_contact_remark WHERE owner_user_id = $1`,
-		`DELETE FROM im_friend_request WHERE from_user_id = $1 OR to_user_id = $1`,
-		`DELETE FROM claw_im_users WHERE user_id = $1`,
+	type deleteStmt struct {
+		query string
+		args  []interface{}
 	}
+	var stmts []deleteStmt
 	if isOps {
 		// 运维账号的本地行在 rongcloud_* 侧：先删依赖（node_control /
 		// agent_cli 有 ON DELETE CASCADE，upgrade 是 SET NULL），再删 node
 		// 与 user，最后清掉本功能写入的启停配置。全部在同一事务里。
-		stmts = []string{
-			`DELETE FROM rongcloud_node_control WHERE node_id IN (SELECT id FROM rongcloud_node WHERE rongcloud_user_id = $1)`,
-			`DELETE FROM rongcloud_node_agent_cli WHERE node_id IN (SELECT id FROM rongcloud_node WHERE rongcloud_user_id = $1)`,
-			`UPDATE rongcloud_node_upgrade SET node_id = NULL WHERE node_id IN (SELECT id FROM rongcloud_node WHERE rongcloud_user_id = $1)`,
-			`DELETE FROM rongcloud_node WHERE rongcloud_user_id = $1`,
-			`DELETE FROM rongcloud_system_config WHERE config_key = $2`,
-			`DELETE FROM rongcloud_user WHERE rongcloud_user_id = $1`,
+		// 占位符必须从 $1 连续编号且与 args 一一对应：PostgreSQL 在扩展
+		// 协议下会拒绝无法推断类型的未引用参数（曾把 config_key 写成 $2
+		// 却同时传 userID，导致 42P18 "could not determine data type of
+		// parameter $1"，前端只看到 database error）。
+		stmts = []deleteStmt{
+			{`DELETE FROM rongcloud_node_control WHERE node_id IN (SELECT id FROM rongcloud_node WHERE rongcloud_user_id = $1)`, []interface{}{userID}},
+			{`DELETE FROM rongcloud_node_agent_cli WHERE node_id IN (SELECT id FROM rongcloud_node WHERE rongcloud_user_id = $1)`, []interface{}{userID}},
+			{`UPDATE rongcloud_node_upgrade SET node_id = NULL WHERE node_id IN (SELECT id FROM rongcloud_node WHERE rongcloud_user_id = $1)`, []interface{}{userID}},
+			{`DELETE FROM rongcloud_node WHERE rongcloud_user_id = $1`, []interface{}{userID}},
+			{`DELETE FROM rongcloud_system_config WHERE config_key = $1`, []interface{}{clawAdminOpsStatusKey(userID)}},
+			{`DELETE FROM rongcloud_user WHERE rongcloud_user_id = $1`, []interface{}{userID}},
+		}
+	} else {
+		for _, query := range []string{
+			`DELETE FROM claw_im_user_quota WHERE user_id = $1`,
+			`DELETE FROM claw_lobster WHERE user_id = $1`,
+			`UPDATE rongcloud_node SET claimed_by_user_id = NULL WHERE claimed_by_user_id = $1`,
+			`DELETE FROM im_contact_remark WHERE owner_user_id = $1`,
+			`DELETE FROM im_friend_request WHERE from_user_id = $1 OR to_user_id = $1`,
+			`DELETE FROM claw_im_users WHERE user_id = $1`,
+		} {
+			stmts = append(stmts, deleteStmt{query, []interface{}{userID}})
 		}
 	}
-	for _, stmt := range stmts {
-		if strings.Contains(stmt, "config_key = $2") {
-			if _, err := tx.Exec(ctx, stmt, userID, clawAdminOpsStatusKey(userID)); err != nil {
-				clawAdminFail(w, 500, "database error")
-				return
-			}
-			continue
-		}
-		if _, err := tx.Exec(ctx, stmt, userID); err != nil {
+	for _, st := range stmts {
+		if _, err := tx.Exec(ctx, st.query, st.args...); err != nil {
 			clawAdminFail(w, 500, "database error")
 			return
 		}
