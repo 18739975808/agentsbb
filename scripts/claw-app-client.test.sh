@@ -47,23 +47,44 @@ grep -q "hash=$hash" "$STUB_LOG" || fail "provision psql missing sha256(secret)"
 grep -q "$out" "$STUB_LOG" && fail "plaintext secret leaked into SQL"
 grep -q "INSERT INTO claw_app_clients" "$STUB_LOG" || fail "provision did not insert"
 
-# rotate: updates in place with a fresh secret/hash.
+# rotate without overrides: updates only secret hash, must not touch name/rate.
 old="$out"
 : >"$STUB_LOG"
-out="$(STUB_STATUS=active APP_NAME=xuangene "$script" rotate 2>"$tmp/err")"
+out="$(STUB_STATUS=active APP_NAME=xuangene RATE_PER_MIN=120 "$script" rotate 2>"$tmp/err")"
 [[ "$out" =~ ^[0-9a-f]{64}$ ]] || fail "rotate secret is not 64 hex chars"
 [ "$out" != "$old" ] || fail "rotate returned the same secret"
 grep -q "UPDATE claw_app_clients" "$STUB_LOG" || fail "rotate did not update"
 grep -q "hash=$(sha_of "$out")" "$STUB_LOG" || fail "rotate psql missing new hash"
 grep -q "$out" "$STUB_LOG" && fail "rotate plaintext leaked into SQL"
+grep -q "name =" "$STUB_LOG" && fail "rotate without --name must not update name"
+grep -q "rate_per_min =" "$STUB_LOG" && fail "rotate without --rate-per-min must not update rate_per_min"
+grep -q "name=" "$STUB_LOG" && fail "rotate without --name must not pass name"
+grep -q "rate=" "$STUB_LOG" && fail "rotate without --rate-per-min must not pass rate"
+
+# rotate with explicit overrides: only supplied fields are updated.
+old="$out"
+: >"$STUB_LOG"
+out="$(STUB_STATUS=active "$script" rotate --name custom-name --rate-per-min 999 2>"$tmp/err")"
+[[ "$out" =~ ^[0-9a-f]{64}$ ]] || fail "rotate --name/--rate-per-min secret is not 64 hex chars"
+grep -q "name = :'name'" "$STUB_LOG" || fail "rotate --name did not update name"
+grep -q "rate_per_min = :rate" "$STUB_LOG" || fail "rotate --rate-per-min did not update rate"
+grep -q "name=custom-name" "$STUB_LOG" || fail "rotate --name value not passed"
+grep -q "rate=999" "$STUB_LOG" || fail "rotate --rate-per-min value not passed"
 
 # rollback: restores hash of the old secret read from stdin.
 : >"$STUB_LOG"
-out="$(printf '%s\n' "$old" | "$script" rollback - 2>"$tmp/err")"
+out="$(printf '%s\n' "$old" | STUB_STATUS=active "$script" rollback - 2>"$tmp/err")"
 [ -z "$out" ] || fail "rollback must not print secrets"
 grep -q "UPDATE claw_app_clients" "$STUB_LOG" || fail "rollback did not update"
 grep -q "hash=$(sha_of "$old")" "$STUB_LOG" || fail "rollback psql missing old hash"
 grep -q "$old" "$STUB_LOG" && fail "rollback plaintext leaked into SQL"
+
+# rollback on a non-active client is rejected without UPDATE.
+: >"$STUB_LOG"
+if printf '%s\n' "$old" | STUB_STATUS=disabled "$script" rollback - >/dev/null 2>"$tmp/err"; then
+  fail "rollback on disabled client must fail"
+fi
+grep -q "UPDATE claw_app_clients" "$STUB_LOG" && fail "rollback on disabled client must not update"
 
 # verify: runs the documented read-only checks.
 : >"$STUB_LOG"

@@ -27,7 +27,9 @@ Notes:
   - provision reuses an existing active row and does not write the DB.
   - rotate replaces the single app_secret_hash in place; the old secret stops
     working immediately. Keep the old secret in the secret manager for rollback.
-  - rollback reads the previous plaintext secret from a file or stdin (-).
+    Only explicitly passed --name / --rate-per-min fields are updated.
+  - rollback reads the previous plaintext secret from a file or stdin (-) and
+    requires the target row to be active.
   - stdout is only the new plaintext secret on provision/rotate; logs go to stderr.
 EOF
 }
@@ -67,7 +69,10 @@ sha256_hex() {
 
 validate_common() {
   [[ "$APP_ID" =~ ^[a-z0-9][a-z0-9_-]{1,31}$ ]] || die "APP_ID must match ^[a-z0-9][a-z0-9_-]{1,31}$: $APP_ID"
-  [[ "$RATE_PER_MIN" =~ ^[0-9]+$ ]] || die "rate_per_min must be a non-negative integer: $RATE_PER_MIN"
+}
+
+validate_rate() {
+  [[ "$1" =~ ^[0-9]+$ ]] || die "rate_per_min must be a non-negative integer: $1"
 }
 
 app_status() {
@@ -90,6 +95,7 @@ SQL
 
 cmd_provision() {
   validate_common
+  validate_rate "$RATE_PER_MIN"
   local status
   status="$(app_status)"
   if [ -n "$status" ]; then
@@ -123,6 +129,7 @@ SQL
 
 cmd_rotate() {
   validate_common
+  [ -z "$ROTATE_RATE" ] || validate_rate "$ROTATE_RATE"
   local status
   status="$(app_status)"
   [ -n "$status" ] || die "app_id=$APP_ID does not exist; run provision first"
@@ -134,12 +141,20 @@ cmd_rotate() {
   hash="$(sha256_hex "$secret")"
   [ "${#hash}" -eq 64 ] || die "generated sha256 has unexpected length ${#hash}"
 
-  updated="$(psql_q -tA -v hash="$hash" -v name="$APP_NAME" -v rate="$RATE_PER_MIN" <<'SQL'
+  local set_clause="app_secret_hash = :'hash', updated_at = now()"
+  local -a args=(-tA -v "hash=$hash")
+  if [ -n "$ROTATE_NAME" ]; then
+    set_clause="$set_clause, name = :'name'"
+    args+=(-v "name=$ROTATE_NAME")
+  fi
+  if [ -n "$ROTATE_RATE" ]; then
+    set_clause="$set_clause, rate_per_min = :rate"
+    args+=(-v "rate=$ROTATE_RATE")
+  fi
+
+  updated="$(psql_q "${args[@]}" <<SQL
 UPDATE claw_app_clients
-   SET app_secret_hash = :'hash',
-       name = :'name',
-       rate_per_min = :rate,
-       updated_at = now()
+   SET $set_clause
  WHERE app_id = :'app_id'
 RETURNING app_id;
 SQL
@@ -152,6 +167,10 @@ SQL
 cmd_rollback() {
   local source="$1"
   validate_common
+  local status
+  status="$(app_status)"
+  [ -n "$status" ] || die "app_id=$APP_ID does not exist; run provision first"
+  [ "$status" = "active" ] || die "app_id=$APP_ID status=$status; refusing to rollback a non-active client"
   local secret hash updated
   if [ "$source" = "-" ]; then
     IFS= read -r secret || true
@@ -188,16 +207,25 @@ main() {
       cmd_verify
       ;;
     provision|rotate)
+      local name_flag="" rate_flag=""
       while [ "$#" -gt 0 ]; do
         case "$1" in
-          --name) [ "$#" -ge 2 ] || die "--name needs a value"; APP_NAME="$2"; shift 2 ;;
-          --rate-per-min) [ "$#" -ge 2 ] || die "--rate-per-min needs a value"; RATE_PER_MIN="$2"; shift 2 ;;
+          --name) [ "$#" -ge 2 ] && [ -n "$2" ] || die "--name needs a non-empty value"; name_flag="$2"; shift 2 ;;
+          --rate-per-min) [ "$#" -ge 2 ] && [ -n "$2" ] || die "--rate-per-min needs a value"; rate_flag="$2"; shift 2 ;;
           -h|--help) usage; exit 0 ;;
           *) die "unknown argument: $1" ;;
         esac
       done
-      [ -n "$APP_NAME" ] || die "name must not be empty"
-      if [ "$cmd" = provision ]; then cmd_provision; else cmd_rotate; fi
+      if [ "$cmd" = provision ]; then
+        [ -z "$name_flag" ] || APP_NAME="$name_flag"
+        [ -z "$rate_flag" ] || RATE_PER_MIN="$rate_flag"
+        [ -n "$APP_NAME" ] || die "name must not be empty"
+        cmd_provision
+      else
+        ROTATE_NAME="$name_flag"
+        ROTATE_RATE="$rate_flag"
+        cmd_rotate
+      fi
       ;;
     rollback)
       [ "$#" -eq 1 ] || { usage; exit 2; }
