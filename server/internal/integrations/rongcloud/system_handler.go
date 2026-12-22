@@ -390,18 +390,29 @@ func (h *systemHandler) handleAICommand(ctx context.Context, msg NormalizedMessa
 		// participation on binding_role === 'owner' over this list, and the
 		// sender is the claw user (its user_id doubles as the rc account id),
 		// so the friend edge of msg.FromUserID is exactly their bound nodes.
+		// 归属按「好友边 ∪ claimed_by_user_id 投影」判定：单账号模式下不再
+		// 写好友边，设备归属只体现在 claimed_by_user_id 投影上。
 		ownedRC := map[string]bool{}
+		haveOwnershipSource := false
 		if h.client != nil {
 			friends, err := h.client.FriendIDs(ctx, msg.FromUserID)
 			if err != nil {
-				h.logger.Warn("rongcloud: ai getNodes friend lookup failed, listing workspace-wide", "from", msg.FromUserID, "error", err)
-				ownedRC = nil
+				h.logger.Warn("rongcloud: ai getNodes friend lookup failed", "from", msg.FromUserID, "error", err)
 			} else {
+				haveOwnershipSource = true
 				for _, friend := range friends {
 					ownedRC[friend] = true
 				}
 			}
-		} else {
+		}
+		sender := strings.TrimSpace(msg.FromUserID)
+		for _, n := range nodes {
+			if n.ClaimedByUserID.Valid && strings.TrimSpace(n.ClaimedByUserID.String) == sender {
+				ownedRC[n.RongcloudUserID] = true
+				haveOwnershipSource = true
+			}
+		}
+		if !haveOwnershipSource {
 			ownedRC = nil
 		}
 		records := make([]map[string]interface{}, 0, len(nodes))

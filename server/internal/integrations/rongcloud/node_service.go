@@ -754,16 +754,18 @@ func (s *NodeService) LegacyNodeRecords(ctx context.Context, userID string) ([]m
 	}
 	var ownedRC map[string]bool
 	if userID != "" {
-		if s.client == nil {
+		ownedRC = make(map[string]bool)
+		if s.client != nil {
+			friends, ferr := s.client.FriendIDs(ctx, userID)
+			if ferr == nil {
+				for _, friend := range friends {
+					ownedRC[friend] = true
+				}
+			} else if !s.unifiedAccount.Load() {
+				return nil, ferr
+			}
+		} else if !s.unifiedAccount.Load() {
 			return nil, errors.New("rongcloud: API client not configured")
-		}
-		friends, err := s.client.FriendIDs(ctx, userID)
-		if err != nil {
-			return nil, err
-		}
-		ownedRC = make(map[string]bool, len(friends))
-		for _, friend := range friends {
-			ownedRC[friend] = true
 		}
 	}
 	insts, err := s.queries.ListActiveChannelInstallations(ctx, string(TypeRongCloud))
@@ -776,6 +778,16 @@ func (s *NodeService) LegacyNodeRecords(ctx context.Context, userID string) ([]m
 	nodes, err := s.queries.ListRongCloudNodesByWorkspace(ctx, insts[0].WorkspaceID)
 	if err != nil {
 		return nil, err
+	}
+	// 单账号后没有融云好友边：把 claimed_by_user_id 投影命中的节点也并入
+	// 归属集（旧模式两者取并集，兼容投影已写但好友边暂不可用的过渡期）。
+	if ownedRC != nil {
+		uid := strings.TrimSpace(userID)
+		for _, n := range nodes {
+			if n.ClaimedByUserID.Valid && strings.TrimSpace(n.ClaimedByUserID.String) == uid {
+				ownedRC[n.RongcloudUserID] = true
+			}
+		}
 	}
 	// The ops (运维) node for each machine powers the maintenance feature but
 	// must not surface as its own device row. Index it by machine so the
@@ -978,7 +990,12 @@ func (s *NodeService) ListUserFriends(ctx context.Context, rongCloudUserID strin
 	}
 	friends, err := s.client.getFriends(ctx, rongCloudUserID)
 	if err != nil {
-		return nil, err
+		if !s.unifiedAccount.Load() {
+			return nil, err
+		}
+		// 单账号模式不再依赖融云好友边；好友接口失败时仍可从归属投影列出
+		// 自己名下的 agent。
+		friends = nil
 	}
 	ids := make([]string, 0, len(friends))
 	for _, f := range friends {
@@ -1021,6 +1038,59 @@ func (s *NodeService) ListUserFriends(ctx context.Context, rongCloudUserID strin
 			record["groupJoinBlocked"] = true
 		}
 		list = append(list, record)
+	}
+	// 单账号模式：自有 agent 不再作为融云好友存在，直接把 claimed_by_user_id
+	// 投影到当前账号下的 agent 节点补进好友列表，供通讯录「我的智能体」分组。
+	if s.unifiedAccount.Load() {
+		if dbtx := s.claimStore(); dbtx != nil {
+			seen := make(map[string]bool, len(list))
+			for _, rec := range list {
+				if id, _ := rec["userId"].(string); id != "" {
+					seen[id] = true
+				}
+			}
+			ownerName := ""
+			_ = dbtx.QueryRow(ctx,
+				`SELECT COALESCE(NULLIF(nickname,''), NULLIF(username,''), '') FROM claw_im_users WHERE user_id = $1`,
+				rongCloudUserID).Scan(&ownerName)
+			rows, qErr := dbtx.Query(ctx, `
+				SELECT n.rongcloud_user_id, COALESCE(u.name,''), COALESCE(u.portrait_uri,''),
+				       COALESCE(n.ai_type,''), COALESCE(n.machine_id,'')
+				  FROM rongcloud_node n
+				  LEFT JOIN rongcloud_user u ON u.rongcloud_user_id = n.rongcloud_user_id
+				 WHERE n.claimed_by_user_id = $1
+				 ORDER BY n.created_at ASC`, rongCloudUserID)
+			if qErr == nil {
+				defer rows.Close()
+				for rows.Next() {
+					var rcID, name, portrait, aiType, machineID string
+					if err := rows.Scan(&rcID, &name, &portrait, &aiType, &machineID); err != nil {
+						continue
+					}
+					if rcID == "" || seen[rcID] || aiType == OpsAgentType {
+						continue
+					}
+					if machineID != "" && rcID == "rc_node_"+machineIdentityKey(machineID) {
+						continue // machine infrastructure node stays hidden
+					}
+					seen[rcID] = true
+					if name == "" {
+						name = rcID
+					}
+					record := map[string]interface{}{
+						"userId":      rcID,
+						"username":    rcID,
+						"nickname":    name,
+						"portraitUri": portrait,
+						"ownerId":     rongCloudUserID,
+					}
+					if ownerName != "" {
+						record["ownerName"] = ownerName
+					}
+					list = append(list, record)
+				}
+			}
+		}
 	}
 	return list, nil
 }
