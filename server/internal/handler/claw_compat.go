@@ -1282,6 +1282,9 @@ func (h *Handler) ClawDeviceNodes(w http.ResponseWriter, r *http.Request) {
 		clawJSON(w, 400, 400, "缺少设备凭据", nil)
 		return
 	}
+	// 单账号模式要先按 claimed_by_user_id 找认领用户（权限投影走裸 SQL，
+	// 需要注入连接池，见 clawAttachNodeClaimDB）。
+	h.clawAttachNodeClaimDB()
 	creds, err := h.RongCloudNode.MachineAgentCredentials(r.Context(), req.NodeID, req.CredentialID, req.Secret, req.WantPerAgentOps)
 	if err != nil {
 		if errors.Is(err, rongcloud.ErrInvalidDeviceCredential) {
