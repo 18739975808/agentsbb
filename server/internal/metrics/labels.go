@@ -64,6 +64,9 @@ var businessMetricLabels = map[string][]string{
 	"multica_agent_runtime_lookup_total":               {labelSource, labelResult},
 	"multica_issue_metadata_mutation_total":            {labelOp, labelResult},
 	"multica_issue_metadata_mutation_duration_seconds": {labelOp, labelResult},
+	"multica_claw_app_session_init_total":              {labelResult},
+	"multica_claw_app_session_init_duration_seconds":   {labelResult},
+	"multica_claw_app_session_init_rate_limited_total": {},
 
 	// PR3 funnel / community / commercial.
 	"multica_signup_total":                             {labelSignupSource},
@@ -187,7 +190,16 @@ var (
 	knownFailureReasons       = map[string]string{}
 	knownRuntimeLookupSources = map[string]string{}
 	knownRuntimeLookupResults = map[string]string{}
-	modelAliasUnsafeRe        = regexp.MustCompile(`[^a-z0-9._:/+-]+`)
+	knownClawAppInitResults   = map[string]string{
+		ClawAppInitResultCreated:      ClawAppInitResultCreated,
+		ClawAppInitResultExisting:     ClawAppInitResultExisting,
+		ClawAppInitResultBadRequest:   ClawAppInitResultBadRequest,
+		ClawAppInitResultUnauthorized: ClawAppInitResultUnauthorized,
+		ClawAppInitResultForbidden:    ClawAppInitResultForbidden,
+		ClawAppInitResultRateLimited:  ClawAppInitResultRateLimited,
+		ClawAppInitResultServerError:  ClawAppInitResultServerError,
+	}
+	modelAliasUnsafeRe = regexp.MustCompile(`[^a-z0-9._:/+-]+`)
 )
 
 func init() {
@@ -218,6 +230,41 @@ func metricLabels(metric string) []string {
 		panic("missing business metric label definition for " + metric)
 	}
 	return labels
+}
+
+// Claw app session init outcomes (A4). Closed enum: result labels must never
+// carry appId, userId, externalUserId, or tokens.
+const (
+	ClawAppInitResultCreated      = "created"
+	ClawAppInitResultExisting     = "existing"
+	ClawAppInitResultBadRequest   = "bad_request"
+	ClawAppInitResultUnauthorized = "unauthorized"
+	ClawAppInitResultForbidden    = "forbidden"
+	ClawAppInitResultRateLimited  = "rate_limited"
+	ClawAppInitResultServerError  = "server_error"
+)
+
+// AllClawAppInitResults lists every result label in a stable order for prewarming.
+func AllClawAppInitResults() []string {
+	return []string{
+		ClawAppInitResultCreated,
+		ClawAppInitResultExisting,
+		ClawAppInitResultBadRequest,
+		ClawAppInitResultUnauthorized,
+		ClawAppInitResultForbidden,
+		ClawAppInitResultRateLimited,
+		ClawAppInitResultServerError,
+	}
+}
+
+// NormalizeClawAppInitResult maps an outcome onto the closed enum. Unknown
+// results collapse to server_error rather than minting a new series.
+func NormalizeClawAppInitResult(value string) string {
+	value = strings.ToLower(strings.TrimSpace(value))
+	if normalized, ok := knownClawAppInitResults[value]; ok {
+		return normalized
+	}
+	return ClawAppInitResultServerError
 }
 
 // Agent-runtime lookup sources (MUL-6884). A single-row read of agent_runtime

@@ -36,6 +36,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	obsmetrics "github.com/multica-ai/multica/server/internal/metrics"
 )
 
 // clawAppSessionTicketTTL 是窗口登录票据的有效期。比扫码登录的 180 秒长一点：
@@ -117,13 +119,32 @@ func clawAppUserID(appID, externalUserID string) string {
 func (h *Handler) ClawAppInitSession(w http.ResponseWriter, r *http.Request) {
 	// Tokens must never be cached by intermediaries or browser caches.
 	w.Header().Set("Cache-Control", "no-store")
+	started := time.Now()
+	result := obsmetrics.ClawAppInitResultServerError
+	defer func() {
+		h.Metrics.RecordClawAppInit(result, time.Since(started))
+	}()
 	ctx := r.Context()
 	client, err := h.clawAppAuth(r)
 	if err != nil {
+		attemptedAppID := strings.TrimSpace(r.Header.Get("X-App-Id"))
+		switch {
+		case errors.Is(err, errClawAppDisabled):
+			result = obsmetrics.ClawAppInitResultForbidden
+			logClawAppInitFailure(attemptedAppID, result, "app_disabled", http.StatusForbidden, started)
+		case errors.Is(err, errClawAppUnauthorized):
+			result = obsmetrics.ClawAppInitResultUnauthorized
+			logClawAppInitFailure(attemptedAppID, result, "invalid_credentials", http.StatusUnauthorized, started)
+		default:
+			result = obsmetrics.ClawAppInitResultServerError
+			logClawAppInitFailure(attemptedAppID, result, "auth_check_failed", http.StatusInternalServerError, started)
+		}
 		clawAppAuthError(w, err)
 		return
 	}
 	if !h.clawAppRateOK(w, client) {
+		result = obsmetrics.ClawAppInitResultRateLimited
+		logClawAppInitFailure(client.AppID, result, "rate_limited", http.StatusTooManyRequests, started)
 		return
 	}
 	var req struct {
@@ -133,44 +154,57 @@ func (h *Handler) ClawAppInitSession(w http.ResponseWriter, r *http.Request) {
 		AvatarURL string `json:"avatarUrl"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		result = obsmetrics.ClawAppInitResultBadRequest
 		clawJSON(w, 400, 400, "请求参数错误", nil)
 		return
 	}
 	externalUserID := strings.TrimSpace(req.ExternalUserID)
 	if externalUserID == "" || len(externalUserID) > 200 {
+		result = obsmetrics.ClawAppInitResultBadRequest
 		clawJSON(w, 400, 400, "externalUserId 不能为空且不超过 200 字符", nil)
 		return
 	}
 	displayName := strings.TrimSpace(req.DisplayName)
 	if len([]rune(displayName)) > 64 {
+		result = obsmetrics.ClawAppInitResultBadRequest
 		clawJSON(w, 400, 400, "displayName 不超过 64 字", nil)
 		return
 	}
 	avatarURL := strings.TrimSpace(req.AvatarURL)
 	if len(avatarURL) > 2048 {
+		result = obsmetrics.ClawAppInitResultBadRequest
 		clawJSON(w, 400, 400, "avatarUrl 不超过 2048 字符", nil)
 		return
 	}
 
 	created, err := h.clawAppEnsureUser(ctx, client.AppID, externalUserID, displayName, avatarURL)
 	if err != nil {
-		slog.Error("claw: app session init failed", "appId", client.AppID, "error", err)
+		result = obsmetrics.ClawAppInitResultServerError
+		logClawAppInitFailure(client.AppID, result, "ensure_user_failed", http.StatusInternalServerError, started)
 		clawJSON(w, 500, 500, "初始化用户失败", nil)
 		return
 	}
 	if created.Status != "active" {
+		result = obsmetrics.ClawAppInitResultForbidden
+		logClawAppInitFailure(client.AppID, result, "user_disabled", http.StatusForbidden, started)
 		clawJSON(w, 403, 403, "账号已被禁用", nil)
 		return
 	}
 
 	token, err := h.clawAppMintToken(ctx, created.UserID, created.Nickname, created.Username, created.PortraitURI)
 	if err != nil {
-		slog.Error("claw: app session init mint token", "appId", client.AppID, "userId", created.UserID, "error", err)
+		result = obsmetrics.ClawAppInitResultServerError
+		logClawAppInitFailure(client.AppID, result, "mint_token_failed", http.StatusInternalServerError, started)
 		clawJSON(w, 500, 500, "获取IM Token失败", nil)
 		return
 	}
 
 	h.clawAppTouchClient(ctx, client.AppID)
+	if created.IsNew {
+		result = obsmetrics.ClawAppInitResultCreated
+	} else {
+		result = obsmetrics.ClawAppInitResultExisting
+	}
 
 	clawJSON(w, 200, 200, "ok", map[string]interface{}{
 		"userId":      created.UserID,
@@ -181,6 +215,27 @@ func (h *Handler) ClawAppInitSession(w http.ResponseWriter, r *http.Request) {
 		// created=false 表示这是重复 init（幂等命中），方便对方区分「首次建号」。
 		"created": created.IsNew,
 	})
+}
+
+// logClawAppInitFailure emits a redacted failure log. appId is logged only when
+// it matches the allowed pattern; userId, externalUserId, secrets and tokens
+// are never logged. The success path stays silent (metrics only).
+func logClawAppInitFailure(appID, result, errorCode string, status int, started time.Time) {
+	attrs := []any{
+		"result", result,
+		"status", status,
+		"code", status,
+		"errorCode", errorCode,
+		"durationMs", time.Since(started).Milliseconds(),
+	}
+	if appID = strings.TrimSpace(appID); clawAppIDPattern.MatchString(appID) {
+		attrs = append(attrs, "appId", appID)
+	}
+	if status >= http.StatusInternalServerError {
+		slog.Error("claw: app session init failed", attrs...)
+	} else {
+		slog.Warn("claw: app session init rejected", attrs...)
+	}
 }
 
 // ClawAppWebLoginTicket POST /api/claw/app/web-login-ticket
@@ -287,7 +342,7 @@ func (h *Handler) clawAppEnsureUser(ctx context.Context, appID, externalUserID, 
 				displayName, existing.UserID); uErr == nil {
 				existing.Nickname = displayName
 			} else {
-				slog.Warn("claw: app user rename failed", "userId", existing.UserID, "error", uErr)
+				slog.Warn("claw: app user rename failed", "errorCode", "rename_failed")
 			}
 		}
 		if avatarURL != "" && avatarURL != existing.PortraitURI {

@@ -82,6 +82,9 @@ type BusinessMetrics struct {
 	agentRuntimeLookup            *prometheus.CounterVec
 	issueMetadataMutation         *prometheus.CounterVec
 	issueMetadataMutationDuration *prometheus.HistogramVec
+	clawAppInit                   *prometheus.CounterVec
+	clawAppInitDuration           *prometheus.HistogramVec
+	clawAppInitRateLimited        prometheus.Counter
 
 	activeMu    sync.Mutex
 	activeTasks map[string]activeTaskLabels
@@ -297,6 +300,18 @@ func NewBusinessMetrics() *BusinessMetrics {
 			Namespace: "multica", Subsystem: "issue_metadata", Name: "mutation_duration_seconds",
 			Help: "Duration of issue metadata database work by operation and bounded result, including fallback reads after conditional no-ops.", Buckets: chatClaimResumeQueryDurationBuckets,
 		}, metricLabels("multica_issue_metadata_mutation_duration_seconds")),
+		clawAppInit: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: "multica", Subsystem: "claw_app_session_init", Name: "total",
+			Help: "Total Claw app session init calls by bounded result.",
+		}, metricLabels("multica_claw_app_session_init_total")),
+		clawAppInitDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Namespace: "multica", Subsystem: "claw_app_session_init", Name: "duration_seconds",
+			Help: "Duration of Claw app session init calls by bounded result.", Buckets: chatClaimResumeQueryDurationBuckets,
+		}, metricLabels("multica_claw_app_session_init_duration_seconds")),
+		clawAppInitRateLimited: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: "multica", Subsystem: "claw_app_session_init", Name: "rate_limited_total",
+			Help: "Total Claw app session init calls rejected by the per-app rate limiter.",
+		}),
 		activeTasks: map[string]activeTaskLabels{},
 		events:      newBusinessEventMetrics(),
 	}
@@ -313,6 +328,11 @@ func NewBusinessMetrics() *BusinessMetrics {
 			m.agentRuntimeLookup.WithLabelValues(source, result).Add(0)
 		}
 	}
+	for _, result := range AllClawAppInitResults() {
+		m.clawAppInit.WithLabelValues(result).Add(0)
+		m.clawAppInitDuration.WithLabelValues(result)
+	}
+	m.clawAppInitRateLimited.Add(0)
 	return m
 }
 
@@ -354,7 +374,25 @@ func (m *BusinessMetrics) Collectors() []prometheus.Collector {
 		m.agentRuntimeLookup,
 		m.issueMetadataMutation,
 		m.issueMetadataMutationDuration,
+		m.clawAppInit,
+		m.clawAppInitDuration,
+		m.clawAppInitRateLimited,
 	}, m.events.collectors()...)
+}
+
+// RecordClawAppInit records one Claw app session init attempt with its bounded
+// result and end-to-end latency. rate_limited is also exposed as a dedicated
+// counter so alerting does not need to sum across result labels.
+func (m *BusinessMetrics) RecordClawAppInit(result string, duration time.Duration) {
+	if m == nil {
+		return
+	}
+	result = NormalizeClawAppInitResult(result)
+	m.clawAppInit.WithLabelValues(result).Inc()
+	m.clawAppInitDuration.WithLabelValues(result).Observe(duration.Seconds())
+	if result == ClawAppInitResultRateLimited {
+		m.clawAppInitRateLimited.Inc()
+	}
 }
 
 // RecordIssueMetadataMutation records the UPDATE and, for a no-row result, its
