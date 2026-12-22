@@ -23,6 +23,7 @@
 | B2 | `claw_app_clients` `unihub` secret | 生成本次 `X-App-Secret`（32 字节随机），`sha256` 入 agentsbb DB，明文交璇玑 `XUANGENE_AGENTSBB_APP_SECRET`；保留旧值回滚 | 按 A2 SOP 执行；`verify` 记录（不记录明文） |
 | B3 | 测试账号 | 提供一个已绑定 UniHub 的测试账号（取 `kf_unihub_identity.unihub_user_id`，或 UniHub userId 可登录测试账号）；如需多设备/多用户场景再给 2–3 个 | 测试账号标识与获取方式（经受控通道） |
 | B4 | 凭据传递方式 | 确认测试/预发/生产凭据各自交付渠道（secret manager / 受控临时文件），执行人有权读取 | 通道说明 + 接收人清单 |
+| B5 | agentsbb 统一身份登录环境变量 | **配置人**：staging 由 staging 部署负责人按 C1 配置并演练；生产由运维在 C5 发布窗口配置并重启。**必填**（简化授权码流）：`UNIHUB_APP_ID`、`UNIHUB_CLIENT_SECRET`（secret 通道交付，严禁下发前端/CLI）、`UNIHUB_OIDC_REDIRECT_URI`（`https://<agentsbb-host>/api/auth/unihub/callback`，必须与 UniHub 后台登记白名单**逐字一致**）；**可选**：`UNIHUB_EXCHANGE_URL`（默认 `https://unihub.quukk.com/api/apps/login/exchange`）、`UNIHUB_LOGIN_URL`（默认 `https://unihub.quukk.com/login`）；**犇马断言启用时**另配 `BENMA_ASSERT_SECRET`（不落库；未设会由 `JWT_SECRET` 派生，生产建议显式设置）。 | 核对变量已配置（不打印值）；staging/生产 `GET /api/auth/unihub/start` 返回 302 到 UniHub 登录页且非 `login_error=oidc_not_configured`；`/api/auth/unihub/callback` 路由存在（非 404）；`UNIHUB_OIDC_REDIRECT_URI` 与 UniHub 后台登记逐字核对；记录配置时间/执行人 |
 
 ## C. 环境与发布（负责人：运维/用户；研发配合）
 
