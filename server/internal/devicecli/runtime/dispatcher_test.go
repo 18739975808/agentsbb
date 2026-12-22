@@ -538,6 +538,43 @@ func TestDispatcherPrivateGateAndFsRestriction(t *testing.T) {
 	}
 }
 
+func TestDispatcherFsRestrictionIsPerAgent(t *testing.T) {
+	h := newDispatcherHarness(t)
+	h.runner.fn = func(_ context.Context, _ agentrun.TurnOptions) (string, error) { return "OK", nil }
+	allowFsOff := false
+	allowFsOn := true
+	snapshot := &permissions.Snapshot{
+		OwnerUserID: "owner-1", OwnerUserIDPresent: true,
+		Agents: []permissions.AgentPermissionEntry{
+			{Agent: "codex", NodeID: "node-codex", AllowFs: &allowFsOff},
+			{Agent: "opencode", NodeID: "node-opencode", AllowFs: &allowFsOn},
+		},
+	}
+	h.dispatch.deps.PermissionSnapshot = func() *permissions.Snapshot { return snapshot }
+
+	// codex is restricted by its own allowFs=false.
+	h.dispatch.deps.PermissionNodeID = "node-codex"
+	h.dispatch.deps.AgentName = "codex"
+	h.dispatch.deps.AgentIdentity = "codex"
+	if err := h.dispatch.Handle(context.Background(), privateTextMessage("uid-codex", "写文件", "")); err != nil {
+		t.Fatal(err)
+	}
+	if !h.runner.call(0).FsRestricted {
+		t.Fatal("codex should be restricted by its own allowFs=false")
+	}
+
+	// opencode keeps its own allowFs=true and must not be dragged down by codex.
+	h.dispatch.deps.PermissionNodeID = "node-opencode"
+	h.dispatch.deps.AgentName = "opencode"
+	h.dispatch.deps.AgentIdentity = "opencode"
+	if err := h.dispatch.Handle(context.Background(), privateTextMessage("uid-opencode", "写文件", "")); err != nil {
+		t.Fatal(err)
+	}
+	if h.runner.call(1).FsRestricted {
+		t.Fatal("opencode should not be restricted by codex's allowFs=false")
+	}
+}
+
 func TestDispatcherHtmlCardAndReviseAction(t *testing.T) {
 	h := newDispatcherHarness(t)
 	fence := strings.Repeat(string(byte(96)), 3)

@@ -153,14 +153,33 @@ func TestFsRestrictionAndBehaviorPrompt(t *testing.T) {
 	snapshot := &Snapshot{Agents: []AgentPermissionEntry{
 		{Agent: "claude", NodeID: "n1", AllowFs: boolPtr(false), BehaviorPrompt: " 行为规则 "},
 		{Agent: "opencode", NodeID: "n2", AllowFs: boolPtr(true)},
+		{Agent: "codex", NodeID: "n4", AllowFs: boolPtr(false)},
 		{Agent: "ops", NodeID: "n3", AllowFs: boolPtr(false)},
 	}}
-	restriction := FsRestrictionFor(snapshot, "claude")
+	restriction := FsRestrictionFor(snapshot, "n1", "claude")
 	if !restriction.Restricted || len(restriction.Because) != 1 || restriction.Because[0] != "claude" ||
-		len(restriction.Participating) != 2 {
-		t.Fatalf("restriction = %+v", restriction)
+		len(restriction.Participating) != 1 || restriction.Participating[0] != "claude" {
+		t.Fatalf("claude restriction = %+v", restriction)
 	}
-	if exempt := FsRestrictionFor(snapshot, "ops@codex_rc"); !exempt.Exempt || exempt.Restricted {
+	// Per-agent independence: another agent's allowFs=false must not restrict
+	// this agent, and this agent's allowFs=true must not be dragged down.
+	if opencode := FsRestrictionFor(snapshot, "n2", "opencode"); opencode.Restricted {
+		t.Fatalf("opencode should be unrestricted regardless of claude: %+v", opencode)
+	}
+	if codex := FsRestrictionFor(snapshot, "n4", "codex"); !codex.Restricted ||
+		len(codex.Because) != 1 || codex.Because[0] != "codex" {
+		t.Fatalf("codex restriction = %+v", codex)
+	}
+	// nodeID wins over the agent argument, so duplicate/renamed runtimes still
+	// resolve to their own permission entry.
+	if byNode := FsRestrictionFor(snapshot, "n2", "claude"); byNode.Restricted {
+		t.Fatalf("node n2 should resolve to unrestricted opencode: %+v", byNode)
+	}
+	// Missing entry keeps the historical permissive behaviour.
+	if missing := FsRestrictionFor(snapshot, "n-unknown", "unknown"); missing.Restricted {
+		t.Fatalf("missing entry should stay unrestricted: %+v", missing)
+	}
+	if exempt := FsRestrictionFor(snapshot, "n3", "ops@codex_rc"); !exempt.Exempt || exempt.Restricted {
 		t.Fatalf("ops exempt = %+v", exempt)
 	}
 	if got := BehaviorPromptFor(snapshot, "n1", ""); got != "行为规则" {

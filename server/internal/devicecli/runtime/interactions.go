@@ -359,7 +359,7 @@ func (d *Dispatcher) handleInteractionAction(ctx context.Context, msg InboundIMM
 }
 
 func (d *Dispatcher) runInteractionContinuation(ctx context.Context, prompt, sessionKey string) (string, error) {
-	fsGate := permissions.FsRestrictionFor(d.permissionSnapshot(), d.agentIdentity())
+	fsGate := permissions.FsRestrictionFor(d.permissionSnapshot(), d.deps.PermissionNodeID, d.agentIdentity())
 	return d.withSessionResume(ctx, sessionKey, func(resumeID string) (string, error) {
 		return d.deps.Runner.Run(ctx, agentrun.TurnOptions{
 			ExecPath: d.deps.ExecPath, AgentName: d.deps.AgentName, AgentIdentity: d.deps.AgentIdentity,

@@ -318,7 +318,7 @@ func (d *Dispatcher) handleText(ctx context.Context, msg InboundIMMessage) error
 		return nil
 	}
 	behaviorPrompt := permissions.BehaviorPromptFor(snapshot, d.deps.PermissionNodeID, d.deps.AgentName)
-	fsGate := permissions.FsRestrictionFor(snapshot, d.agentIdentity())
+	fsGate := permissions.FsRestrictionFor(snapshot, d.deps.PermissionNodeID, d.agentIdentity())
 
 	if command := ParseUseModelCommand(text); command != nil {
 		return d.handleUseModel(ctx, msg.FromUserID, command)
@@ -613,7 +613,7 @@ func (d *Dispatcher) handleCardAction(ctx context.Context, msg InboundIMMessage)
 	}
 	sessionKey := TurnSessionKey(VenuePrivate, msg.FromUserID)
 	snapshot := d.permissionSnapshot()
-	fsGate := permissions.FsRestrictionFor(snapshot, d.agentIdentity())
+	fsGate := permissions.FsRestrictionFor(snapshot, d.deps.PermissionNodeID, d.agentIdentity())
 	behaviorPrompt := permissions.BehaviorPromptFor(snapshot, d.deps.PermissionNodeID, d.deps.AgentName)
 	model := d.effectiveModel(d.resolveUserModel(msg.FromUserID, ""))
 	out, err := d.withSessionResume(ctx, sessionKey, func(resumeID string) (string, error) {
@@ -823,7 +823,7 @@ func (d *Dispatcher) handleTitleSummarize(ctx context.Context, msg InboundIMMess
 		return nil
 	}
 	start := now
-	fsGate := permissions.FsRestrictionFor(d.permissionSnapshot(), d.agentIdentity())
+	fsGate := permissions.FsRestrictionFor(d.permissionSnapshot(), d.deps.PermissionNodeID, d.agentIdentity())
 	out, err := d.deps.Runner.Run(ctx, agentrun.TurnOptions{
 		ExecPath: d.deps.ExecPath, AgentName: d.deps.AgentName, AgentIdentity: d.deps.AgentIdentity,
 		Prompt: BuildTitleSummarizePrompt(req), Model: d.effectiveModel(req.Model),
@@ -896,7 +896,7 @@ func (d *Dispatcher) handleRoleRecommend(ctx context.Context, msg InboundIMMessa
 	}
 	start := d.deps.Now()
 	d.logf("role recommend: request %s max_roles=%d from %s", req.RequestID, req.MaxRoles, msg.FromUserID)
-	fsGate := permissions.FsRestrictionFor(d.permissionSnapshot(), d.agentIdentity())
+	fsGate := permissions.FsRestrictionFor(d.permissionSnapshot(), d.deps.PermissionNodeID, d.agentIdentity())
 	out, err := d.deps.Runner.Run(turnCtx, agentrun.TurnOptions{
 		ExecPath: d.deps.ExecPath, AgentName: d.deps.AgentName, AgentIdentity: d.deps.AgentIdentity,
 		Prompt: BuildRoleRecommendPrompt(req), Model: d.effectiveModel(req.Model),
@@ -1106,7 +1106,7 @@ func (d *Dispatcher) handleCommand(ctx context.Context, msg InboundIMMessage) er
 		}
 	}
 	explicitModel := d.resolveUserModel(requesterID, stringParam(params, "model"))
-	fsGate := permissions.FsRestrictionFor(d.permissionSnapshot(), d.agentIdentity())
+	fsGate := permissions.FsRestrictionFor(d.permissionSnapshot(), d.deps.PermissionNodeID, d.agentIdentity())
 	return d.runStreamedTurn(ctx, streamTurnRequest{
 		conversationType: convType,
 		conversationID:   replyTo,

@@ -497,17 +497,12 @@ func (s *Supervisor) applyPermissionSnapshot(control deviceapi.DeviceControlSnap
 		return
 	}
 	s.permissionSignature = signature
-	agentsToSync := append([]string(nil), s.bound...)
-	if len(agentsToSync) == 0 {
-		for _, entry := range merged.Agents {
-			if entry.Agent != "" {
-				agentsToSync = append(agentsToSync, entry.Agent)
-			}
+	for _, entry := range merged.Agents {
+		if entry.Agent == "" {
+			continue
 		}
-	}
-	restriction := permissions.FsRestrictionFor(&merged, "opencode")
-	for _, agentName := range agentsToSync {
-		if path := agentrun.SyncAgentPermissionConfig(agentName, restriction.Restricted); path != "" {
+		restriction := permissions.FsRestrictionFor(&merged, entry.NodeID, entry.Agent)
+		if path := agentrun.SyncAgentPermissionConfig(entry.Agent, restriction.Restricted); path != "" {
 			s.logf("supervisor: synced opencode config %s (fsRestricted=%v)\n", path, restriction.Restricted)
 		}
 	}

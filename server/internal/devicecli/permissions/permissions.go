@@ -491,35 +491,32 @@ func FsGateExempt(agent string) bool {
 	return name == "ops" || strings.HasPrefix(name, "ops@")
 }
 
-func FsRestrictionFor(snapshot *Snapshot, agent string) FsRestriction {
+// FsRestrictionFor reports whether the given agent may not read or write local
+// files. Each agent owns its own allowFs bit: one agent's setting never
+// restricts another agent on the same machine. Matching prefers nodeID so
+// duplicate runtimes or renamed nodes still resolve to their own permission.
+func FsRestrictionFor(snapshot *Snapshot, nodeID, agent string) FsRestriction {
 	if snapshot == nil {
 		return FsRestriction{}
 	}
 	if FsGateExempt(agent) {
 		return FsRestriction{Exempt: true}
 	}
-	var participating []string
-	var off []string
-	for _, entry := range snapshot.Agents {
-		if FsGateExempt(entry.Agent) {
-			continue
-		}
-		label := entry.Agent
-		if label == "" {
-			label = entry.NodeID
-		}
-		if label == "" {
-			label = "?"
-		}
-		participating = append(participating, label)
-		if entry.AllowFs != nil && !*entry.AllowFs {
-			off = append(off, label)
-		}
+	label := strings.TrimSpace(agent)
+	if label == "" {
+		label = strings.TrimSpace(nodeID)
 	}
-	if len(off) == 0 {
-		return FsRestriction{Restricted: false, Participating: participating}
+	if label == "" {
+		label = "?"
 	}
-	return FsRestriction{Restricted: true, Because: off, Participating: participating}
+	entry, found := FindEntry(snapshot, nodeID, agent)
+	if !found {
+		return FsRestriction{Participating: []string{label}}
+	}
+	if entry.AllowFs != nil && !*entry.AllowFs {
+		return FsRestriction{Restricted: true, Because: []string{label}, Participating: []string{label}}
+	}
+	return FsRestriction{Participating: []string{label}}
 }
 
 func BehaviorPromptFor(snapshot *Snapshot, nodeID, agent string) string {
