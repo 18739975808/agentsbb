@@ -1309,6 +1309,10 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 			// 每台机器保留一个机器级 ops，作用域隔离改由提示词 + 命令层 scope
 			// 承担。需要旧行为时把 CLAW_PER_AGENT_OPS_ENABLED 置真。
 			h.RongCloudNode.SetPerAgentOpsEnabled(envBool("CLAW_PER_AGENT_OPS_ENABLED", false))
+			// 单账号身份模型：所有 agent/ops 复用认领用户的融云账号（不再按
+			// 机器/agent 注册独立融云用户占名额），消息按 envelope 里的
+			// machineId/agent/sessionId 路由。
+			h.RongCloudNode.SetUnifiedAccountEnabled(envBool("CLAW_UNIFIED_ACCOUNT", true))
 			h.RongCloudChatroom = rongcloud.NewChatroomService(queries, rcClient, slog.Default())
 			h.RongCloudPairing = rongcloud.NewPairingService(queries, rcBox, slog.Default())
 			// The coordinator needs the admin-configured 「人设提示词」 for the
