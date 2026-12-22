@@ -191,12 +191,20 @@ func runAgentRuntimeCommand(cmd *cobra.Command, agentName, model, opsSuffix, ops
 		}
 	}
 
-	processedPath := stores.DefaultProcessedUIDsPath(creds.NodeID)
-	answeredPath := stores.DefaultAnsweredTurnsPath(creds.NodeID)
+	stateNodeID := creds.NodeID
+	if stateNodeID == "" {
+		stateNodeID = selfUserID
+	}
+	processedPath := stores.DefaultProcessedUIDsPath(stateNodeID)
+	answeredPath := stores.DefaultAnsweredTurnsPath(stateNodeID)
 	var artifactUploadWarned sync.Once
-	userModels := stores.NewFileUserModelStore(stores.DefaultUserModelsPath(selfUserID))
-	agentSessions := stores.NewFileAgentSessionStore(stores.DefaultAgentSessionsPath(selfUserID))
-	deviceModel := stores.NewFileAgentDefaultModelStore(stores.DefaultAgentDefaultModelPath(selfUserID))
+	// Per-node state files. In unified-account mode selfUserID is the shared
+	// user account for every agent on this machine, so keying these files by
+	// selfUserID would make codex/opencode/ops overwrite each other's sessions
+	// and model preferences.
+	userModels := stores.NewFileUserModelStore(stores.DefaultUserModelsPath(stateNodeID))
+	agentSessions := stores.NewFileAgentSessionStore(stores.DefaultAgentSessionsPath(stateNodeID))
+	deviceModel := stores.NewFileAgentDefaultModelStore(stores.DefaultAgentDefaultModelPath(stateNodeID))
 	answeredTurns := stores.NewAnsweredTurnStore(stores.AnsweredTurnStoreOpts{Path: answeredPath})
 	modelLoader := modelcatalog.NewLoader(modelcatalog.Options{
 		AgentName: execAgentName, ExecPath: execPath, Cwd: effectiveCwd,
@@ -222,7 +230,8 @@ func runAgentRuntimeCommand(cmd *cobra.Command, agentName, model, opsSuffix, ops
 		},
 		SelfUserID: selfUserID, NodeID: selfUserID,
 		UnifiedAccount: creds.UnifiedAccount, MachineID: creds.MachineID,
-		AgentName: execAgentName, AgentIdentity: identity,
+		AgentTargetID: creds.AgentTargetID,
+		AgentName:     execAgentName, AgentIdentity: identity,
 		ExecPath: execPath, Cwd: effectiveCwd, RunModel: model,
 		ReviseSourceDir: effectiveCwd,
 		ArtifactDir:     effectiveCwd,
@@ -293,6 +302,7 @@ func runAgentRuntimeCommand(cmd *cobra.Command, agentName, model, opsSuffix, ops
 	loop := devruntime.NewLoop(devruntime.LoopOptions{
 		Transport: transport, Dispatcher: dispatcher, ProcessedUIDsPath: processedPath, Logf: logf,
 		UnifiedAccount: creds.UnifiedAccount, MachineID: creds.MachineID, AgentName: identity,
+		AgentTargetID: creds.AgentTargetID,
 	})
 
 	heartbeatDone := make(chan struct{})

@@ -92,6 +92,9 @@ type AgentCredential struct {
 	// MachineID+Agent in the message envelope.
 	MachineID      string `json:"machineId,omitempty"`
 	UnifiedAccount bool   `json:"unifiedAccount,omitempty"`
+	// AgentTargetID is this agent's virtual node RongCloud id, retained for
+	// client-side conversation routing while RongCloudUser is the shared user id.
+	AgentTargetID string `json:"agentTargetId,omitempty"`
 }
 
 type AgentControlState struct {

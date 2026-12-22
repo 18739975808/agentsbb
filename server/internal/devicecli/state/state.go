@@ -36,6 +36,7 @@ type StoredCredentials struct {
 	// route IM messages by envelope instead of by RongCloud user id.
 	MachineID      string `json:"machineId,omitempty"`
 	UnifiedAccount bool   `json:"unifiedAccount,omitempty"`
+	AgentTargetID  string `json:"agentTargetId,omitempty"`
 }
 
 var legacyServerURLs = []string{

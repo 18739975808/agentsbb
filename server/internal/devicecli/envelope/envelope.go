@@ -40,7 +40,12 @@ type Envelope struct {
 	Agent     string `json:"agent,omitempty"`
 	SessionID string `json:"sessionId,omitempty"`
 	TargetID  string `json:"targetId,omitempty"`
-	Content   string `json:"content"`
+	// AgentTargetID is the virtual agent/node RongCloud id (the conversation
+	// id clients render). In the single-account model TargetID is the physical
+	// transport target (the shared user id), so clients need this extra field
+	// to put an inbound message back into the right virtual conversation.
+	AgentTargetID string `json:"agentTargetId,omitempty"`
+	Content       string `json:"content"`
 	// OpsAgent is kept for backwards compatibility with the legacy private
 	// ops flow. New callers should use Agent + Kind instead.
 	OpsAgent string `json:"opsAgent,omitempty"`

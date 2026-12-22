@@ -49,6 +49,7 @@ type FrameInput struct {
 	OpsAgent         string
 	MachineID        string
 	Agent            string
+	AgentTargetID    string
 	SessionID        string
 	Activity         []activity.Step
 	Timeline         []TimelineEntry
@@ -71,6 +72,7 @@ type framePayload struct {
 	OpsAgent         string          `json:"ops_agent,omitempty"`
 	MachineID        string          `json:"machineId,omitempty"`
 	Agent            string          `json:"agent,omitempty"`
+	AgentTargetID    string          `json:"agentTargetId,omitempty"`
 	SessionID        string          `json:"sessionId,omitempty"`
 	Activity         []activity.Step `json:"activity,omitempty"`
 	Timeline         []TimelineEntry `json:"timeline,omitempty"`
@@ -118,6 +120,7 @@ func BuildFrame(input FrameInput) (string, error) {
 		OpsAgent:         input.OpsAgent,
 		MachineID:        input.MachineID,
 		Agent:            input.Agent,
+		AgentTargetID:    input.AgentTargetID,
 		SessionID:        input.SessionID,
 		Activity:         compactActivityForFrame(input.Activity),
 		Timeline:         input.Timeline,

@@ -2,8 +2,10 @@ package runtime
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -48,6 +50,7 @@ type LoopOptions struct {
 	UnifiedAccount bool
 	MachineID      string
 	AgentName      string
+	AgentTargetID  string
 }
 
 // Loop consumes inbound RongCloud messages, applies loop/replay guards,
@@ -134,6 +137,12 @@ func (l *Loop) HandleMessage(ctx context.Context, msg InboundIMMessage) {
 	} else if self := l.selfUserID(); self != "" && msg.FromUserID == self {
 		l.logf("im in: dropping own message (loop guard)")
 		return
+	}
+	if l.opts.UnifiedAccount && (msg.ObjectName == "command" || msg.ObjectName == "chat_stop" || msg.ObjectName == "card_action") {
+		if !routeFieldsMatch(msg.Content, l.opts.MachineID, l.opts.AgentName) {
+			l.logf("im in: dropping %s for another machine/agent", msg.ObjectName)
+			return
+		}
 	}
 	if l.dedupe.IsDuplicate(msg.MessageUID) {
 		l.logf("im in: dropping replayed message uid=%s", msg.MessageUID)
@@ -226,6 +235,9 @@ func (l *Loop) sendDropNotice(ctx context.Context, msg InboundIMMessage, status 
 		Status:           status,
 		Text:             "",
 		ErrorCode:        errorCode,
+		MachineID:        l.unifiedMachineID(),
+		Agent:            l.unifiedAgent(),
+		AgentTargetID:    l.unifiedAgentTargetID(),
 	})
 	if err != nil {
 		return
@@ -235,6 +247,53 @@ func (l *Loop) sendDropNotice(ctx context.Context, msg InboundIMMessage, status 
 		defer l.asyncWG.Done()
 		_ = l.opts.Transport.SendMessage(ctx, msg.FromUserID, "chat_stream", frame)
 	}()
+}
+
+// routeFieldsMatch mirrors Dispatcher.commandRouteMatches for the pre-queue
+// fast path. Non-text protocol traffic on the shared account must carry the
+// target machineId+agent; unaddressed messages are dropped rather than letting
+// every agent on the machine execute or reject the request.
+func routeFieldsMatch(raw, machineID, agent string) bool {
+	var meta struct {
+		MachineID string `json:"machineId"`
+		Agent     string `json:"agent"`
+	}
+	if json.Unmarshal([]byte(raw), &meta) != nil {
+		return false
+	}
+	gotMachine := strings.TrimSpace(meta.MachineID)
+	gotAgent := strings.TrimSpace(meta.Agent)
+	if gotMachine == "" && gotAgent == "" {
+		return false
+	}
+	if gotMachine != "" && !strings.EqualFold(gotMachine, machineID) {
+		return false
+	}
+	if gotAgent != "" && !strings.EqualFold(gotAgent, agent) {
+		return false
+	}
+	return true
+}
+
+func (l *Loop) unifiedMachineID() string {
+	if !l.opts.UnifiedAccount {
+		return ""
+	}
+	return l.opts.MachineID
+}
+
+func (l *Loop) unifiedAgent() string {
+	if !l.opts.UnifiedAccount {
+		return ""
+	}
+	return l.opts.AgentName
+}
+
+func (l *Loop) unifiedAgentTargetID() string {
+	if !l.opts.UnifiedAccount {
+		return ""
+	}
+	return l.opts.AgentTargetID
 }
 
 // Idle waits until queue work and fire-and-forget dispatches/notices finish.

@@ -50,6 +50,7 @@ type DispatcherDeps struct {
 	// old per-account behavior.
 	UnifiedAccount     bool
 	MachineID          string
+	AgentTargetID      string
 	AgentName          string
 	AgentIdentity      string
 	ExecPath           string
@@ -149,11 +150,25 @@ func (d *Dispatcher) nodeID() string {
 	return d.deps.SelfUserID
 }
 
+// agentTargetID is this process's virtual node RongCloud id. Clients use it
+// to place a unified-account reply/stream back into the virtual conversation
+// even though the transport sender is the shared user account.
+func (d *Dispatcher) agentTargetID() string {
+	if strings.TrimSpace(d.deps.AgentTargetID) != "" {
+		return strings.TrimSpace(d.deps.AgentTargetID)
+	}
+	if !d.deps.UnifiedAccount {
+		return d.nodeID()
+	}
+	return ""
+}
+
 // buildFrame fills in unified-account routing metadata when enabled.
 func (d *Dispatcher) buildFrame(input chatstream.FrameInput) (string, error) {
 	if d.deps.UnifiedAccount {
 		input.MachineID = d.deps.MachineID
 		input.Agent = d.agentIdentity()
+		input.AgentTargetID = d.agentTargetID()
 	}
 	return chatstream.BuildFrame(input)
 }
@@ -181,7 +196,11 @@ func (d *Dispatcher) replyEnvelope(content, opsAgent, sessionID, targetID string
 	if !d.deps.UnifiedAccount {
 		return marshalTextEnvelope(content, opsAgent)
 	}
-	raw, err := envelope.AgentMessage(d.deps.MachineID, d.agentIdentity(), sessionID, targetID, content)
+	raw, err := envelope.Encode(envelope.Envelope{
+		Kind: envelope.KindAgent, MachineID: d.deps.MachineID, Agent: d.agentIdentity(),
+		SessionID: sessionID, TargetID: targetID, AgentTargetID: d.agentTargetID(),
+		Content: content, OpsAgent: opsAgent,
+	})
 	if err != nil {
 		return marshalTextEnvelope(content, opsAgent)
 	}
@@ -265,7 +284,9 @@ func (d *Dispatcher) handleText(ctx context.Context, msg InboundIMMessage) error
 				return nil
 			}
 			text = env.Content
-			if env.Agent != "" {
+			if env.OpsAgent != "" {
+				entryAgent = env.OpsAgent
+			} else if env.Agent != "" && env.Agent != "ops" {
 				entryAgent = env.Agent
 			}
 			envelopeSessionID = env.SessionID
@@ -274,7 +295,7 @@ func (d *Dispatcher) handleText(ctx context.Context, msg InboundIMMessage) error
 			}
 		}
 	}
-	privateSessionKey := PrivateSessionKey(msg.FromUserID, entryAgent)
+	privateSessionKey := d.privateSessionKey(msg.FromUserID, entryAgent)
 	// An explicit sessionId from the envelope wins over the derived key: it
 	// is the agent conversation the user wants to continue.
 	resumeSessionID := envelopeSessionID
@@ -349,6 +370,57 @@ func (d *Dispatcher) agentIdentity() string {
 		return d.deps.AgentIdentity
 	}
 	return d.deps.AgentName
+}
+
+// privateSessionKey keeps per-conversation agent sessions isolated when every
+// process on the machine logs in with the same shared RongCloud user account.
+// The machine id, executing agent and optional ops entry agent are folded into
+// the key; legacy mode keeps the historical key shape byte-for-byte.
+func (d *Dispatcher) privateSessionKey(userID, entryAgent string) string {
+	if !d.deps.UnifiedAccount {
+		return PrivateSessionKey(userID, entryAgent)
+	}
+	identity := d.agentIdentity()
+	if strings.EqualFold(identity, "ops") {
+		if trimmed := strings.TrimSpace(entryAgent); trimmed != "" {
+			identity += ":" + trimmed
+		}
+	} else if trimmed := strings.TrimSpace(entryAgent); trimmed != "" && !strings.EqualFold(trimmed, identity) {
+		identity += ":" + trimmed
+	}
+	if machine := strings.TrimSpace(d.deps.MachineID); machine != "" {
+		identity = machine + ":" + identity
+	}
+	return PrivateSessionKey(userID, identity)
+}
+
+// commandRouteMatches enforces unified-account addressing on non-text protocol
+// messages (command / chat_stop / card_action). All agents on the machine see
+// the same P2P traffic because they share one RongCloud account; without this
+// filter every agent would answer a request addressed to one of them.
+func (d *Dispatcher) commandRouteMatches(raw string) bool {
+	if !d.deps.UnifiedAccount {
+		return true
+	}
+	var meta struct {
+		MachineID string `json:"machineId"`
+		Agent     string `json:"agent"`
+	}
+	if json.Unmarshal([]byte(raw), &meta) != nil {
+		return false
+	}
+	machine := strings.TrimSpace(meta.MachineID)
+	agent := strings.TrimSpace(meta.Agent)
+	if machine == "" && agent == "" {
+		return false
+	}
+	if machine != "" && !strings.EqualFold(machine, d.deps.MachineID) {
+		return false
+	}
+	if agent != "" && !strings.EqualFold(agent, d.agentIdentity()) {
+		return false
+	}
+	return true
 }
 
 func (d *Dispatcher) logPrivateGate(reason, fromUserID string) {
@@ -452,6 +524,14 @@ func (d *Dispatcher) deliverAgentReply(ctx context.Context, toUserID, out, opsAg
 		"msg_type": "card_message",
 		"card":     cards.BuildHtmlCard(cardID, result.Rest, html),
 	}
+	if d.deps.UnifiedAccount {
+		payload["machineId"] = d.deps.MachineID
+		payload["agent"] = d.agentIdentity()
+		payload["agentTargetId"] = d.agentTargetID()
+		if opsAgent != "" {
+			payload["ops_agent"] = opsAgent
+		}
+	}
 	data, _ := json.Marshal(payload)
 	return d.send(ctx, toUserID, "card_message", string(data))
 }
@@ -467,6 +547,10 @@ func (d *Dispatcher) findHtmlCard(cardID, fromUserID string) (htmlCardEntry, boo
 }
 
 func (d *Dispatcher) handleCardAction(ctx context.Context, msg InboundIMMessage) error {
+	if !d.commandRouteMatches(msg.Content) {
+		d.logf("im in: dropping card_action for another machine/agent")
+		return nil
+	}
 	var action struct {
 		CardID string            `json:"cardId"`
 		Action cardActionPayload `json:"action"`
@@ -913,6 +997,10 @@ func (d *Dispatcher) handleDiscussionCancel(ctx context.Context, msg InboundIMMe
 }
 
 func (d *Dispatcher) handleCommand(ctx context.Context, msg InboundIMMessage) error {
+	if !d.commandRouteMatches(msg.Content) {
+		d.logf("im in: dropping command for another machine/agent")
+		return nil
+	}
 	if req := ParseDeviceStatusRequest(msg.Content); req != nil {
 		return d.handleDeviceStatus(ctx, msg, req)
 	}
@@ -1083,6 +1171,10 @@ func (d *Dispatcher) locateActiveStream(msg InboundIMMessage, streamID, requestM
 }
 
 func (d *Dispatcher) handleChatStop(ctx context.Context, msg InboundIMMessage) error {
+	if !d.commandRouteMatches(msg.Content) {
+		d.logf("im in: dropping chat_stop for another machine/agent")
+		return nil
+	}
 	stop := chatstream.ParseChatStopRequest(msg.Content)
 	if stop == nil {
 		return nil
@@ -1109,9 +1201,13 @@ func (d *Dispatcher) handleChatStop(ctx context.Context, msg InboundIMMessage) e
 		NodeID          string `json:"node_id"`
 		Status          string `json:"status"`
 		Code            string `json:"code"`
+		MachineID       string `json:"machineId,omitempty"`
+		Agent           string `json:"agent,omitempty"`
+		AgentTargetID   string `json:"agentTargetId,omitempty"`
 	}{
 		MsgType: "chat_stop_result", ProtocolVersion: 1, RequestID: stop.RequestID,
 		StreamID: stop.StreamID, NodeID: d.nodeID(), Status: status, Code: code,
+		MachineID: d.deps.MachineID, Agent: d.agentIdentity(), AgentTargetID: d.agentTargetID(),
 	}
 	data, _ := json.Marshal(result)
 	_ = d.send(ctx, msg.FromUserID, "chat_stop_result", string(data))
