@@ -138,9 +138,22 @@ func (l *Loop) HandleMessage(ctx context.Context, msg InboundIMMessage) {
 		l.logf("im in: dropping own message (loop guard)")
 		return
 	}
-	if l.opts.UnifiedAccount && (msg.ObjectName == "command" || msg.ObjectName == "chat_stop" || msg.ObjectName == "card_action") {
-		if !routeFieldsMatch(msg.Content, l.opts.MachineID, l.opts.AgentName) {
-			l.logf("im in: dropping %s for another machine/agent", msg.ObjectName)
+	if l.opts.UnifiedAccount {
+		switch msg.ObjectName {
+		case "RC:TxtMsg":
+			// Already envelope-filtered above.
+		case "command", "chat_stop", "card_action":
+			if !routeFieldsMatch(msg.Content, l.opts.MachineID, l.opts.AgentName) {
+				l.logf("im in: dropping %s for another machine/agent", msg.ObjectName)
+				return
+			}
+		default:
+			// Under the shared account RongCloud echoes every agent's outbound
+			// frames (chat_stream / chat_stop_result / card_* / RC:SRSMsg ...)
+			// to every process. They are protocol output, never instructions:
+			// drop them before the session queue. Enqueueing them made a newly
+			// bound agent's history replay overflow the queue and emit a burst
+			// of agent_busy failure frames.
 			return
 		}
 	}

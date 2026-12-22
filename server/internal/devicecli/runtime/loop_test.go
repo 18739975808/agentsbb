@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -263,6 +264,37 @@ func TestLoopBusyDropSendsFailedFrameAndDoesNotRecord(t *testing.T) {
 	}
 	if loop.Dedupe().IsDuplicate("uid-3") {
 		t.Fatal("busy-dropped message must remain unrecorded")
+	}
+}
+
+func TestUnifiedAccountDropsSharedAccountOutputFrames(t *testing.T) {
+	transport := newFakeLoopTransport("shared-user")
+	dispatcher := newFakeLoopDispatcher()
+	loop := NewLoop(LoopOptions{
+		Transport: transport, Dispatcher: dispatcher,
+		UnifiedAccount: true, MachineID: "m1", AgentName: "qwen",
+		Logf: func(string, ...interface{}) {},
+	})
+	ctx := context.Background()
+	for i := 0; i < 6; i++ {
+		loop.HandleMessage(ctx, InboundIMMessage{
+			ObjectName: "chat_stream", FromUserID: "shared-user", TargetID: "shared-user",
+			ConversationType: 1, MessageUID: fmt.Sprintf("frame-%d", i),
+			Content: `{"msg_type":"chat_stream","machineId":"m1","agent":"qwen"}`,
+		})
+	}
+	loop.HandleMessage(ctx, InboundIMMessage{
+		ObjectName: "RC:SRSMsg", FromUserID: "shared-user", TargetID: "shared-user",
+		ConversationType: 1, MessageUID: "srs-1", Content: `{}`,
+	})
+	loop.Idle()
+	if got := dispatcher.handledContents(); len(got) != 0 {
+		t.Fatalf("output frames were dispatched: %v", got)
+	}
+	select {
+	case sent := <-transport.sendCh:
+		t.Fatalf("output frames triggered a notice: %+v", sent)
+	default:
 	}
 }
 
