@@ -765,6 +765,16 @@ func runSupervisorCommand(cmd *cobra.Command, model string) error {
 	normalizedServer := normalizeServer(creds.ServerURL)
 	client := deviceapi.New(normalizedServer)
 	stateWritten := false
+	supervisorStartedAt := time.Now().UnixMilli()
+	writeSupervisorState := func(agentKeys []string) {
+		stateWritten = true
+		if err := daemon.WriteState(paths, daemon.SupervisorState{
+			PID: os.Getpid(), StartedAt: supervisorStartedAt, ExecPath: exe, Cwd: cwd,
+			Model: model, Agents: agentKeys, Version: version,
+		}); err != nil {
+			fmt.Fprintf(cmd.ErrOrStderr(), "supervisor: could not record runtime state: %v\n", err)
+		}
+	}
 	clearOwnState := func() {
 		if current := daemon.ReadState(paths); current == nil || current.PID == os.Getpid() {
 			daemon.ClearState(paths)
@@ -789,16 +799,9 @@ func runSupervisorCommand(cmd *cobra.Command, model string) error {
 		Spawn:  supervisor.ExecSpawner(exe),
 		Stdout: cmd.OutOrStdout(),
 		Stderr: cmd.ErrOrStderr(),
-		OnStarted: func(agentKeys []string) {
-			stateWritten = true
-			if err := daemon.WriteState(paths, daemon.SupervisorState{
-				PID: os.Getpid(), StartedAt: time.Now().UnixMilli(), ExecPath: exe, Cwd: cwd,
-				Model: model, Agents: agentKeys, Version: version,
-			}); err != nil {
-				fmt.Fprintf(cmd.ErrOrStderr(), "supervisor: could not record runtime state: %v\n", err)
-			}
-		},
-		OnStopped: clearOwnState,
+		OnStarted:       writeSupervisorState,
+		OnAgentsChanged: writeSupervisorState,
+		OnStopped:       clearOwnState,
 	})
 	ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

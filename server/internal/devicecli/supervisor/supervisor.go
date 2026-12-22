@@ -92,6 +92,7 @@ type Options struct {
 	Stdout                 io.Writer
 	Stderr                 io.Writer
 	OnStarted              func(agentKeys []string)
+	OnAgentsChanged        func(agentKeys []string)
 	OnStopped              func()
 
 	// Test hooks; zero values fall back to the package constants above.
@@ -310,52 +311,10 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	}
 
 	for _, node := range nodes {
-		if node.Agent == "" {
-			continue
+		if entry := s.newManagedAgentLocked(node, initialDesired, opsBoundNames, found); entry != nil {
+			s.agents[entry.key] = entry
+			s.order = append(s.order, entry.key)
 		}
-		if node.Agent != opsAgentName && node.Agent != superWagieAgentName && !found[node.Agent] {
-			s.logf("agent CLI %s not found on PATH; skipping\n", node.Agent)
-			continue
-		}
-		key := supervisedKey(node)
-		if _, exists := s.agents[key]; exists {
-			continue
-		}
-		runArgs := []string{"run", "--agent", node.Agent}
-		if s.opts.Model != "" {
-			runArgs = append(runArgs, "--model", s.opts.Model)
-		}
-		opsScope := ""
-		if node.Agent == opsAgentName && node.OpsFor != "" {
-			runArgs = append(runArgs, "--ops-suffix", node.OpsFor)
-			opsScope = node.OpsFor
-		}
-		if node.Agent == opsAgentName && node.OpsFor == "" && len(opsBoundNames) > 0 {
-			runArgs = append(runArgs, "--ops-agents", strings.Join(opsBoundNames, ","))
-		}
-		creds := state.StoredCredentials{
-			NodeID: node.NodeID, Token: node.Token, CredentialID: node.CredentialID,
-			DeviceSecret: node.DeviceSecret, ServerURL: s.opts.ServerURL,
-			MachineID: node.MachineID, UnifiedAccount: node.UnifiedAccount,
-			AgentTargetID: node.AgentTargetID,
-		}
-		desired := "running"
-		var seenVersion *int
-		if intent, ok := initialDesired[controlKeyFor(key)]; ok {
-			desired = intent.state
-			v := intent.version
-			seenVersion = &v
-		}
-		entryState := "stopped"
-		if desired == "running" {
-			entryState = "running"
-		}
-		entry := &managedAgent{
-			key: key, agentType: node.Agent, agent: node, runArgs: runArgs, creds: creds,
-			opsScope: opsScope, desired: desired, seenVersion: seenVersion, state: entryState,
-		}
-		s.agents[key] = entry
-		s.order = append(s.order, key)
 	}
 
 	if len(s.agents) == 0 {
@@ -509,13 +468,19 @@ func (s *Supervisor) pollOnce(ctx context.Context) {
 		return
 	}
 	s.applyPermissionSnapshot(snapshot)
+	desired := controlIntents(snapshot)
+	addedKeys := s.refreshBoundAgents(ctx, desired)
 	s.mu.Lock()
 	if s.stopping {
 		s.mu.Unlock()
 		return
 	}
-	s.applyControlStatesLocked(controlIntents(snapshot))
+	s.applyControlStatesLocked(desired)
+	allKeys := append([]string(nil), s.order...)
 	s.mu.Unlock()
+	if len(addedKeys) > 0 && s.opts.OnAgentsChanged != nil {
+		s.opts.OnAgentsChanged(allKeys)
+	}
 	s.handleUpgradeIntent(snapshot.Upgrade)
 }
 
@@ -568,6 +533,123 @@ func (s *Supervisor) applyControlStatesLocked(desired map[string]controlIntent) 
 		}
 		s.startAgentLocked(entry)
 	}
+}
+
+// newManagedAgentLocked builds the managed process description for one bound
+// agent node. It returns nil when the node should not be supervised (unknown
+// CLI or duplicate key). Caller must hold s.mu.
+func (s *Supervisor) newManagedAgentLocked(
+	node deviceapi.AgentCredential,
+	desiredStates map[string]controlIntent,
+	opsBoundNames []string,
+	found map[string]bool,
+) *managedAgent {
+	if node.Agent == "" {
+		return nil
+	}
+	if node.Agent != opsAgentName && node.Agent != superWagieAgentName && !found[node.Agent] {
+		s.logf("agent CLI %s not found on PATH; skipping\n", node.Agent)
+		return nil
+	}
+	key := supervisedKey(node)
+	if _, exists := s.agents[key]; exists {
+		return nil
+	}
+	runArgs := []string{"run", "--agent", node.Agent}
+	if s.opts.Model != "" {
+		runArgs = append(runArgs, "--model", s.opts.Model)
+	}
+	opsScope := ""
+	if node.Agent == opsAgentName && node.OpsFor != "" {
+		runArgs = append(runArgs, "--ops-suffix", node.OpsFor)
+		opsScope = node.OpsFor
+	}
+	if node.Agent == opsAgentName && node.OpsFor == "" && len(opsBoundNames) > 0 {
+		runArgs = append(runArgs, "--ops-agents", strings.Join(opsBoundNames, ","))
+	}
+	creds := state.StoredCredentials{
+		NodeID: node.NodeID, Token: node.Token, CredentialID: node.CredentialID,
+		DeviceSecret: node.DeviceSecret, ServerURL: s.opts.ServerURL,
+		MachineID: node.MachineID, UnifiedAccount: node.UnifiedAccount,
+		AgentTargetID: node.AgentTargetID,
+	}
+	desired := "running"
+	var seenVersion *int
+	if intent, ok := desiredStates[controlKeyFor(key)]; ok {
+		desired = intent.state
+		v := intent.version
+		seenVersion = &v
+	}
+	entryState := "stopped"
+	if desired == "running" {
+		entryState = "running"
+	}
+	return &managedAgent{
+		key: key, agentType: node.Agent, agent: node, runArgs: runArgs, creds: creds,
+		opsScope: opsScope, desired: desired, seenVersion: seenVersion, state: entryState,
+	}
+}
+
+// refreshBoundAgents re-reads the device's bound agent list so bindings made
+// after the supervisor started are picked up without a manual CLI restart.
+// It only adds newly bound agents; existing processes are left untouched.
+func (s *Supervisor) refreshBoundAgents(ctx context.Context, desired map[string]controlIntent) []string {
+	nodes, err := s.opts.API.FetchDeviceNodes(ctx, s.opts.NodeID, s.opts.CredentialID, s.opts.DeviceSecret)
+	if err != nil {
+		s.logf("supervisor: refresh bound agents failed: %v\n", err)
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopping {
+		return nil
+	}
+	known := make(map[string]bool, len(s.bound))
+	for _, name := range s.bound {
+		known[name] = true
+	}
+	newNames := make(map[string]bool)
+	for _, node := range nodes {
+		if node.Agent == "" || known[node.Agent] {
+			continue
+		}
+		known[node.Agent] = true
+		newNames[node.Agent] = true
+		s.bound = append(s.bound, node.Agent)
+	}
+	if len(newNames) == 0 {
+		return nil
+	}
+	opsBoundNames := make([]string, 0, len(s.bound))
+	for _, name := range s.bound {
+		if name != opsAgentName {
+			opsBoundNames = append(opsBoundNames, name)
+		}
+	}
+	found := make(map[string]bool)
+	for _, info := range s.opts.Discover() {
+		found[info.Name] = true
+	}
+	addedKeys := make([]string, 0, len(newNames))
+	for _, node := range nodes {
+		if !newNames[node.Agent] {
+			continue
+		}
+		entry := s.newManagedAgentLocked(node, desired, opsBoundNames, found)
+		if entry == nil {
+			continue
+		}
+		s.agents[entry.key] = entry
+		s.order = append(s.order, entry.key)
+		addedKeys = append(addedKeys, entry.key)
+		s.logf("supervisor: newly bound agent %s detected; starting it\n", entry.key)
+		if entry.desired == "running" {
+			s.launchLocked(entry)
+		} else {
+			s.logf("agent %s is stopped by the operator; leaving it down\n", entry.agentType)
+		}
+	}
+	return addedKeys
 }
 
 func (s *Supervisor) cancelTimerLocked(entry *managedAgent) {

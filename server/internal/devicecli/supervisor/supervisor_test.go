@@ -754,3 +754,57 @@ func TestRunPersistsAndMergesPermissionSnapshot(t *testing.T) {
 }
 
 func boolRef(v bool) *bool { return &v }
+
+func TestRunAddsNewlyBoundAgentWithoutRestart(t *testing.T) {
+	nodes := []deviceapi.AgentCredential{
+		{Agent: "claude", NodeID: "node_claude", Token: "tok_claude", CredentialID: "cred", DeviceSecret: "secret"},
+	}
+	started := make(chan []string, 1)
+	changed := make(chan []string, 2)
+	stopped := make(chan struct{}, 1)
+	h := newHarness(t, nodes, deviceapi.DeviceControlSnapshot{}, func(opts *Options) {
+		opts.Discover = func() []agents.AgentInfo {
+			return []agents.AgentInfo{
+				{Name: "claude", Path: "/bin/claude"},
+				{Name: "codex", Path: "/bin/codex"},
+			}
+		}
+		opts.OnStarted = func(keys []string) { started <- keys }
+		opts.OnAgentsChanged = func(keys []string) { changed <- keys }
+		opts.OnStopped = func() { stopped <- struct{}{} }
+	})
+	h.started, h.stopped = started, stopped
+	defer h.stop()
+	if keys := h.start(); strings.Join(keys, ",") != "claude" {
+		t.Fatalf("initial started keys = %v", keys)
+	}
+	waitFor(t, time.Second, "initial claude spawn", func() bool { return h.spawner.count() == 1 })
+
+	// Bind a new agent on the server after supervisor startup: next control poll
+	// must discover it and launch it without restarting the supervisor.
+	h.api.mu.Lock()
+	h.api.nodes = append(h.api.nodes, deviceapi.AgentCredential{
+		Agent: "codex", NodeID: "node_codex", Token: "tok_codex", CredentialID: "cred", DeviceSecret: "secret",
+	})
+	h.api.mu.Unlock()
+
+	waitFor(t, time.Second, "new codex spawn", func() bool {
+		return len(h.spawner.forKey("codex")) == 1 && h.spawner.count() == 2
+	})
+	if recs := h.spawner.forKey("codex"); len(recs) != 1 || strings.Join(recs[0].spec.RunArgs, " ") != "run --agent codex" {
+		t.Fatalf("codex spawn records = %+v", recs)
+	}
+	select {
+	case keys := <-changed:
+		if strings.Join(keys, ",") != "claude,codex" {
+			t.Fatalf("changed keys = %v, want [claude codex]", keys)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for OnAgentsChanged")
+	}
+	select {
+	case <-changed:
+		t.Fatal("OnAgentsChanged fired more than once for the same new binding")
+	case <-time.After(40 * time.Millisecond):
+	}
+}
