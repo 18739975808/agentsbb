@@ -589,6 +589,33 @@ func deviceOpencodeConfigPath(agent string, lean, terse bool) string {
 	return filepath.Join(base, "opencode-device-"+sanitizeAgentID(agent)+suffix+".json")
 }
 
+// deviceOpencodeConfigXDGHome is the private XDG_CONFIG_HOME we hand to an
+// OpenCode 2.x process so it loads the derived config at
+// <home>/opencode/opencode.json. 2.x ignores OPENCODE_CONFIG entirely, so the
+// legacy env var alone cannot enforce per-agent fs/tool permissions.
+func deviceOpencodeConfigXDGHome(agent string, lean, terse bool) string {
+	suffix := ""
+	if lean {
+		suffix = "-lean"
+	} else if terse {
+		suffix = "-terse"
+	}
+	return filepath.Join(state.StateHome(), "opencode-device-"+sanitizeAgentID(agent)+suffix+"-config")
+}
+
+func writeFileIfChanged(path, content string) bool {
+	if existing, err := os.ReadFile(path); err == nil && string(existing) == content {
+		return true
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return false
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		return false
+	}
+	return true
+}
+
 func envLookup(env []string, key string) string {
 	value := ""
 	for _, entry := range env {
@@ -657,12 +684,13 @@ func ensureDeviceOpencodeConfig(env []string, input deviceOpencodeConfigInput) s
 	instructionFileMu.Lock()
 	defer instructionFileMu.Unlock()
 	source := discoverOpencodeConfigPath(env)
-	if source == "" {
-		return ""
-	}
-	raw, err := os.ReadFile(source)
-	if err != nil {
-		return ""
+	raw := []byte("{}")
+	if source != "" {
+		data, err := os.ReadFile(source)
+		if err != nil {
+			return ""
+		}
+		raw = data
 	}
 	behaviorPath := ""
 	if input.BehaviorPrompt == nil {
@@ -685,13 +713,77 @@ func ensureDeviceOpencodeConfig(env []string, input deviceOpencodeConfigInput) s
 		return ""
 	}
 	target := deviceOpencodeConfigPath(input.AgentName, input.Lean, input.Terse)
-	if existing, err := os.ReadFile(target); err == nil && string(existing) == built {
-		return target
-	}
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+	if !writeFileIfChanged(target, built) {
 		return ""
 	}
-	if err := os.WriteFile(target, []byte(built), 0o644); err != nil {
+	// OpenCode 2.x only reads config from the configured XDG config dir (or
+	// <workdir>/opencode.json) and ignores OPENCODE_CONFIG. Keep a per-agent
+	// copy under its own XDG_CONFIG_HOME so the tool/fs gate reaches 2.x too.
+	xdgConfig := filepath.Join(deviceOpencodeConfigXDGHome(input.AgentName, input.Lean, input.Terse), "opencode", "opencode.json")
+	if !writeFileIfChanged(xdgConfig, built) {
+		return ""
+	}
+	return target
+}
+
+// openClawFsDenyTools are the OpenClaw tools that can read, modify or execute
+// against the local machine. They are denied when this agent's allowFs is off.
+var openClawFsDenyTools = []string{"read", "write", "edit", "apply_patch", "exec", "process"}
+
+// ensureOpenClawRestrictedConfig writes a derived OpenClaw config that disables
+// local filesystem and shell tools. OpenClaw reads OPENCLAW_CONFIG_PATH, so the
+// per-agent fs gate reaches it without touching the user's own config file.
+func ensureOpenClawRestrictedConfig(env []string, agent string) string {
+	source := envLookup(env, "OPENCLAW_CONFIG_PATH")
+	if source == "" {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			source = filepath.Join(home, ".openclaw", "openclaw.json")
+		}
+	}
+	base := map[string]interface{}{}
+	if source != "" {
+		data, err := os.ReadFile(source)
+		if err != nil {
+			if !os.IsNotExist(err) {
+				return ""
+			}
+		} else {
+			var parsed interface{}
+			if json.Unmarshal(data, &parsed) != nil {
+				return ""
+			}
+			if mapped := asJSONMap(parsed); mapped != nil {
+				base = mapped
+			}
+		}
+	}
+	tools := copyJSONMap(base["tools"])
+	execCfg := copyJSONMap(tools["exec"])
+	execCfg["mode"] = "deny"
+	tools["exec"] = execCfg
+	deny := make([]interface{}, 0)
+	seen := map[string]bool{}
+	if existing, ok := tools["deny"].([]interface{}); ok {
+		for _, raw := range existing {
+			if name, ok := raw.(string); ok {
+				seen[name] = true
+			}
+			deny = append(deny, raw)
+		}
+	}
+	for _, name := range openClawFsDenyTools {
+		if !seen[name] {
+			deny = append(deny, name)
+		}
+	}
+	tools["deny"] = deny
+	base["tools"] = tools
+	encoded, err := json.MarshalIndent(base, "", "  ")
+	if err != nil {
+		return ""
+	}
+	target := filepath.Join(state.StateHome(), "openclaw-device-"+sanitizeAgentID(agent)+".json")
+	if !writeFileIfChanged(target, string(encoded)) {
 		return ""
 	}
 	return target
@@ -735,6 +827,17 @@ func applyTurnInstructions(opts TurnOptions) []string {
 	if identity == "" {
 		identity = opts.AgentName
 	}
+	if opts.AgentName == "openclaw" && opts.FsRestricted {
+		base := opts.Env
+		if base == nil {
+			base = os.Environ()
+		} else {
+			base = append([]string(nil), base...)
+		}
+		if path := ensureOpenClawRestrictedConfig(base, identity); path != "" {
+			return setEnvValue(base, "OPENCLAW_CONFIG_PATH", path)
+		}
+	}
 	wantDeviceConfig := identity == "ops" ||
 		(identity == "opencode" && (opts.FsRestricted || opts.BehaviorPrompt != "")) ||
 		((opts.Lean || opts.Terse) && identity == "opencode")
@@ -759,6 +862,7 @@ func applyTurnInstructions(opts TurnOptions) []string {
 	}
 	if configPath := ensureDeviceOpencodeConfig(base, input); configPath != "" {
 		base = setEnvValue(base, "OPENCODE_CONFIG", configPath)
+		base = setEnvValue(base, "XDG_CONFIG_HOME", deviceOpencodeConfigXDGHome(identity, opts.Lean, opts.Terse))
 	}
 	return base
 }

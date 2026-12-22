@@ -293,12 +293,22 @@ func TestEnsureDeviceOpencodeConfigLifecycle(t *testing.T) {
 		t.Fatalf("broken source should fail closed: %q", got)
 	}
 
-	// Missing config source -> no derived config.
+	// Missing config source -> derive from an empty base so device-only
+	// restrictions/instructions still reach OpenCode 2.x.
 	if err := os.Remove(sourcePath); err != nil {
 		t.Fatal(err)
 	}
-	if got := ensureDeviceOpencodeConfig(env, deviceOpencodeConfigInput{AgentName: "opencode"}); got != "" {
-		t.Fatalf("missing source should return empty: %q", got)
+	if got := ensureDeviceOpencodeConfig(env, deviceOpencodeConfigInput{AgentName: "opencode", FsRestricted: true}); got == "" {
+		t.Fatal("missing source should derive from an empty base")
+	} else {
+		raw, err := os.ReadFile(got)
+		if err != nil {
+			t.Fatal(err)
+		}
+		config := decodeBuiltConfig(t, string(raw))
+		if permission := config["permission"].(map[string]interface{}); permission["edit"] != "deny" || permission["bash"] != "deny" {
+			t.Fatalf("missing source restricted config = %+v", config)
+		}
 	}
 }
 
@@ -343,6 +353,13 @@ func TestApplyTurnInstructions(t *testing.T) {
 	if _, err := os.Stat(configPath); err != nil {
 		t.Fatalf("derived config missing: %v", err)
 	}
+	xdgHome := envLookup(env, "XDG_CONFIG_HOME")
+	if xdgHome != deviceOpencodeConfigXDGHome("opencode", false, false) {
+		t.Fatalf("opencode xdg home = %q", xdgHome)
+	}
+	if _, err := os.Stat(filepath.Join(xdgHome, "opencode", "opencode.json")); err != nil {
+		t.Fatalf("opencode xdg config missing: %v", err)
+	}
 
 	leanEnv := applyTurnInstructions(TurnOptions{
 		AgentName: "opencode", AgentIdentity: "opencode", Lean: true, BehaviorPrompt: "", Env: nil,
@@ -350,12 +367,18 @@ func TestApplyTurnInstructions(t *testing.T) {
 	if leanPath := envLookup(leanEnv, "OPENCODE_CONFIG"); leanPath != filepath.Join(stateDir, "opencode-device-opencode-lean.json") {
 		t.Fatalf("lean config path = %q", leanPath)
 	}
+	if leanXDG := envLookup(leanEnv, "XDG_CONFIG_HOME"); leanXDG != deviceOpencodeConfigXDGHome("opencode", true, false) {
+		t.Fatalf("lean xdg home = %q", leanXDG)
+	}
 
 	opsEnv := applyTurnInstructions(TurnOptions{
 		AgentName: "opencode", AgentIdentity: "ops", BehaviorPrompt: "ops 规则", Env: baseEnv,
 	})
 	if opsPath := envLookup(opsEnv, "OPENCODE_CONFIG"); opsPath != filepath.Join(stateDir, "opencode-device-ops.json") {
 		t.Fatalf("ops config path = %q", opsPath)
+	}
+	if opsXDG := envLookup(opsEnv, "XDG_CONFIG_HOME"); opsXDG != deviceOpencodeConfigXDGHome("ops", false, false) {
+		t.Fatalf("ops xdg home = %q", opsXDG)
 	}
 	if _, err := os.Stat(filepath.Join(stateDir, "agent-behavior", "ops.md")); !os.IsNotExist(err) {
 		t.Fatalf("ops should not write a behavior instruction file: %v", err)
@@ -521,6 +544,10 @@ func TestSyncAgentPermissionConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	xdgTarget := filepath.Join(stateDir, "opencode-device-opencode-config", "opencode", "opencode.json")
+	if xdgRaw, err := os.ReadFile(xdgTarget); err != nil || string(xdgRaw) != string(raw) {
+		t.Fatalf("sync xdg copy mismatch: err=%v", err)
+	}
 	config := decodeBuiltConfig(t, string(raw))
 	permission := config["permission"].(map[string]interface{})
 	if permission["read"] != "deny" || permission["bash"] != "deny" {
@@ -548,5 +575,67 @@ func TestSyncAgentPermissionConfig(t *testing.T) {
 	t.Setenv("OPENCODE_CONFIG", "/user/opencode.json")
 	if path := SyncAgentPermissionConfig("opencode", true); path != "" {
 		t.Fatalf("user-managed config should skip sync: %q", path)
+	}
+}
+
+func TestOpenClawRestrictedConfig(t *testing.T) {
+	stateDir := t.TempDir()
+	home := t.TempDir()
+	t.Setenv("AGENTSBB_HOME", stateDir)
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("OPENCLAW_CONFIG_PATH", "")
+
+	env := applyTurnInstructions(TurnOptions{AgentName: "openclaw", FsRestricted: true})
+	cfgPath := envLookup(env, "OPENCLAW_CONFIG_PATH")
+	want := filepath.Join(stateDir, "openclaw-device-openclaw.json")
+	if cfgPath != want {
+		t.Fatalf("openclaw config path = %q, want %q", cfgPath, want)
+	}
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg map[string]interface{}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	tools := cfg["tools"].(map[string]interface{})
+	if tools["exec"].(map[string]interface{})["mode"] != "deny" {
+		t.Fatalf("openclaw exec mode = %+v", tools["exec"])
+	}
+	denied := map[string]bool{}
+	for _, item := range tools["deny"].([]interface{}) {
+		denied[item.(string)] = true
+	}
+	for _, name := range []string{"read", "write", "edit", "apply_patch", "exec", "process"} {
+		if !denied[name] {
+			t.Fatalf("openclaw deny missing %q: %+v", name, denied)
+		}
+	}
+
+	// Unrestricted turns keep the user's config untouched.
+	if unrestricted := applyTurnInstructions(TurnOptions{AgentName: "openclaw"}); envLookup(unrestricted, "OPENCLAW_CONFIG_PATH") != "" {
+		t.Fatalf("unrestricted openclaw got override: %v", unrestricted)
+	}
+
+	// Existing config fields survive and existing deny entries are kept.
+	userConfig := filepath.Join(home, ".openclaw", "openclaw.json")
+	if err := os.MkdirAll(filepath.Dir(userConfig), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(userConfig, []byte(`{"models":{"x":1},"tools":{"deny":["browser"]}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	env = applyTurnInstructions(TurnOptions{AgentName: "openclaw", FsRestricted: true})
+	raw, err = os.ReadFile(envLookup(env, "OPENCLAW_CONFIG_PATH"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg["models"] == nil || !strings.Contains(string(raw), "browser") {
+		t.Fatalf("user openclaw config not preserved: %s", raw)
 	}
 }

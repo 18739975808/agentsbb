@@ -141,6 +141,7 @@ func openCodeServeEnv(baseEnv []string, opts TurnOptions) []string {
 		}
 		if configPath := ensureDeviceOpencodeConfig(env, input); configPath != "" {
 			env = setEnvValue(env, "OPENCODE_CONFIG", configPath)
+			env = setEnvValue(env, "XDG_CONFIG_HOME", deviceOpencodeConfigXDGHome(identity, lean, terse))
 		}
 	}
 	return unsetEnvKey(env, "OPENCODE_SERVER_PASSWORD")

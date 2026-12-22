@@ -73,6 +73,7 @@ func opencodeHelperHubServer(mux *http.ServeMux, mode string) *serveSSEHub {
 func opencodeHelperMain(mode string) int {
 	opencodeHelperRecord("started")
 	opencodeHelperRecord("config=" + os.Getenv("OPENCODE_CONFIG"))
+	opencodeHelperRecord("xdg=" + os.Getenv("XDG_CONFIG_HOME"))
 	opencodeHelperRecord(fmt.Sprintf("server_password_set=%v", os.Getenv("OPENCODE_SERVER_PASSWORD") != ""))
 	if mode == "exit" {
 		_, _ = fmt.Fprintln(os.Stderr, "serve boom")
@@ -239,6 +240,9 @@ func TestOpencodeServeTurnProcessLifecycleAndFallback(t *testing.T) {
 		recordText := readACPRecord(t, record)
 		if !strings.Contains(recordText, "prompt:你好") || !strings.Contains(recordText, "config="+filepath.Join(stateDir, "opencode-device-opencode.json")) {
 			t.Fatalf("2x record = %q", recordText)
+		}
+		if xdgHome := deviceOpencodeConfigXDGHome("opencode", false, false); !strings.Contains(recordText, "xdg="+xdgHome) {
+			t.Fatalf("2x xdg env missing %q in record = %q", xdgHome, recordText)
 		}
 		if strings.Contains(recordText, "interrupt") {
 			t.Fatalf("successful 2x turn should not interrupt: %q", recordText)
