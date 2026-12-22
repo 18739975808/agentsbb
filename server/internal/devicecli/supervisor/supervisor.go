@@ -30,7 +30,9 @@ const (
 	RestartBackoffAfter  = 5
 	RestartSlowLaneDelay = 5 * time.Minute
 	HealthyUptime        = 60 * time.Second
-	DefaultControlPoll   = 10 * time.Second
+	// Keep permission changes close to real time: the control poll is what
+	// delivers allowFs updates from the server to the device snapshot.
+	DefaultControlPoll   = 3 * time.Second
 	opsAgentName         = "ops"
 	superWagieAgentName  = "superwagie"
 )

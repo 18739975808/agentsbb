@@ -19,7 +19,11 @@ import (
 const (
 	PermissionFileEnv   = "AGENTSBB_AGENT_PERMISSIONS_FILE"
 	legacyPermissionEnv = "CLAWMESSENGER_AGENT_PERMISSIONS_FILE"
-	PermissionCacheTTL  = 5000
+	// PermissionCacheTTL is zero so every reader stats the snapshot file.
+	// The file stamp (mtime + size) still avoids reparsing unchanged files,
+	// while a permission toggle reaches the next turn immediately after the
+	// supervisor writes the snapshot instead of waiting for a TTL to expire.
+	PermissionCacheTTL  = 0
 )
 
 type AgentPermissionEntry struct {
