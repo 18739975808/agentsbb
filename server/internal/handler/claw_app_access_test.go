@@ -9,11 +9,21 @@ package handler
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/multica-ai/multica/server/internal/integrations/rongcloud"
+	"github.com/multica-ai/multica/server/internal/testutil"
+	"github.com/multica-ai/multica/server/internal/util/secretbox"
 )
 
 func TestClawAppUserIDIsDeterministicAndSafe(t *testing.T) {
@@ -202,5 +212,505 @@ func TestClawAppAuthRejectsUnknownApp(t *testing.T) {
 	empty := httptest.NewRequest(http.MethodPost, "/api/claw/app/session/init", strings.NewReader(`{}`))
 	if _, err := h.clawAppAuth(empty); err == nil {
 		t.Fatal("missing headers must be rejected")
+	}
+}
+
+// ---- session/init 契约测试 ------------------------------------------------
+
+const clawAppTestSecret = "test-claw-app-secret"
+
+func clawAppSecretHash(secret string) string {
+	sum := sha256.Sum256([]byte(secret))
+	return hex.EncodeToString(sum[:])
+}
+
+// seedClawAppClient 写一行 claw_app_clients 并在用例结束后清掉。
+func seedClawAppClient(t *testing.T, appID, secret, status string, ratePerMin int) {
+	t.Helper()
+	if testHandler == nil || testPool == nil {
+		t.Skip("handler test fixture not initialised (database unavailable)")
+	}
+	dbfx.Cleanup(t, `DELETE FROM claw_app_clients WHERE app_id=$1`, appID)
+	dbfx.Exec(t, `DELETE FROM claw_app_clients WHERE app_id=$1`, appID)
+	dbfx.Exec(t, `
+		INSERT INTO claw_app_clients (app_id, app_secret_hash, name, status, rate_per_min)
+		VALUES ($1, $2, 'claw-app-test', $3, $4)`,
+		appID, clawAppSecretHash(secret), status, ratePerMin)
+}
+
+// cleanupClawAppIdentity 删除测试建出的外部身份及其账号，覆盖重复执行。
+func cleanupClawAppIdentity(t *testing.T, appID, externalID string) {
+	t.Helper()
+	userID := clawAppUserID(appID, externalID)
+	dbfx.Cleanup(t, `DELETE FROM claw_app_identities WHERE app_id=$1 AND external_user_id=$2`, appID, externalID)
+	dbfx.Cleanup(t, `DELETE FROM claw_im_users WHERE user_id=$1`, userID)
+	dbfx.Exec(t, `DELETE FROM claw_app_identities WHERE app_id=$1 AND external_user_id=$2`, appID, externalID)
+	dbfx.Exec(t, `DELETE FROM claw_im_users WHERE user_id=$1`, userID)
+}
+
+func clawAppInitRequest(appID, secret string, body any) *http.Request {
+	req := testutil.JSONRequest(http.MethodPost, "/api/claw/app/session/init", body)
+	return testutil.WithHeaders(req, "X-App-Id", appID, "X-App-Secret", secret)
+}
+
+type fakeRongCloudService struct {
+	server *httptest.Server
+	mu     sync.Mutex
+	calls  int
+	last   map[string][]string
+	token  string
+}
+
+func startFakeRongCloud(t *testing.T, token string) *fakeRongCloudService {
+	t.Helper()
+	f := &fakeRongCloudService{token: token}
+	f.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		f.mu.Lock()
+		f.calls++
+		f.last = r.PostForm
+		tok := f.token
+		f.mu.Unlock()
+		if r.URL.Path != "/user/getToken.json" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "token": tok})
+	}))
+	t.Cleanup(f.server.Close)
+	t.Setenv("CLAW_RONG_API_BASE", f.server.URL)
+	return f
+}
+
+func (f *fakeRongCloudService) callCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
+func (f *fakeRongCloudService) lastFormValue(key string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if vals := f.last[key]; len(vals) > 0 {
+		return vals[0]
+	}
+	return ""
+}
+
+// wireTestRongCloudInstall 在测试库里装一条 active 的融云安装行，供 client_imed
+// token mint 走到按 CLAW_RONG_API_BASE 启动的假融云服务。
+func wireTestRongCloudInstall(t *testing.T, h *Handler, appKey, appSecret string) {
+	t.Helper()
+	box, err := secretbox.New(make([]byte, secretbox.KeySize))
+	if err != nil {
+		t.Fatalf("secretbox.New: %v", err)
+	}
+	sealed, err := box.Seal([]byte(appSecret))
+	if err != nil {
+		t.Fatalf("seal app secret: %v", err)
+	}
+	agentID := createHandlerTestAgent(t, "claw-app-rong-"+t.Name(), nil)
+	config := fmt.Sprintf(`{"app_key":%q,"app_secret_encrypted":%q,"system_node_id":"test-node"}`,
+		appKey, base64.StdEncoding.EncodeToString(sealed))
+	var instID string
+	if err := testPool.QueryRow(context.Background(), `
+		INSERT INTO channel_installation (workspace_id, agent_id, channel_type, config, status, installer_user_id)
+		VALUES ($1, $2, 'rongcloud', $3::jsonb, 'active', $4)
+		RETURNING id`,
+		testWorkspaceID, agentID, config, testUserID).Scan(&instID); err != nil {
+		t.Fatalf("create rongcloud installation: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = testPool.Exec(context.Background(), `DELETE FROM channel_installation WHERE id=$1`, instID)
+	})
+	h.RongCloudInstall = rongcloud.NewInstallService(testHandler.Queries, box, nil)
+}
+
+type clawAppInitEnvelope struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+	Data    struct {
+		UserID      string `json:"userId"`
+		Username    string `json:"username"`
+		Nickname    string `json:"nickname"`
+		PortraitURI string `json:"portraitUri"`
+		Token       string `json:"token"`
+		Created     bool   `json:"created"`
+	} `json:"data"`
+}
+
+// 已有非空 token 时必须原样复用：即便完全不配置融云（mint 必然 500），
+// 端点也要 200 返回库里的旧 token，且不回写/不重签。
+func TestClawAppInitSessionReusesStoredTokenWithoutMint(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("handler test fixture not initialised (database unavailable)")
+	}
+	h := *testHandler
+	h.RongCloudInstall = nil
+	appID := "test-claw-reuse"
+	secret := clawAppTestSecret
+	seedClawAppClient(t, appID, secret, "active", 0)
+	externalID := strings.Repeat("u", 200) // 200 字节边界应放行
+	cleanupClawAppIdentity(t, appID, externalID)
+	displayName := strings.Repeat("字", 64) // 64 rune 边界应放行
+
+	ctx := context.Background()
+	if _, err := h.clawAppEnsureUser(ctx, appID, externalID, "", ""); err != nil {
+		t.Fatalf("seed ensure user: %v", err)
+	}
+	const storedToken = "tok-stored-existing"
+	dbfx.Exec(t, `UPDATE claw_im_users SET rongcloud_token=$1 WHERE user_id=$2`,
+		storedToken, clawAppUserID(appID, externalID))
+
+	env := testutil.Call(t, h.ClawAppInitSession,
+		clawAppInitRequest(appID, secret, map[string]string{
+			"externalUserId": externalID,
+			"displayName":    displayName,
+		})).Want(http.StatusOK)
+	body := env.Map()
+	if got, _ := body["code"].(float64); got != 200 {
+		t.Fatalf("envelope code = %v, want 200; body=%s", body["code"], env.Text())
+	}
+	if got, _ := body["message"].(string); got != "ok" {
+		t.Fatalf("envelope message = %q, want ok", got)
+	}
+	var out clawAppInitEnvelope
+	env.JSON(&out)
+	if out.Data.Token != storedToken {
+		t.Fatalf("token = %q, want stored %q (must not re-mint)", out.Data.Token, storedToken)
+	}
+	wantUserID := clawAppUserID(appID, externalID)
+	if out.Data.UserID != wantUserID || out.Data.Username != wantUserID {
+		t.Fatalf("user identity = %+v, want userId/username %q", out.Data, wantUserID)
+	}
+	if out.Data.Nickname != displayName {
+		t.Fatalf("nickname = %q, want 64-rune displayName", out.Data.Nickname)
+	}
+	if out.Data.Created {
+		t.Fatal("pre-seeded account must return created=false")
+	}
+	var after string
+	if err := testPool.QueryRow(ctx,
+		`SELECT COALESCE(rongcloud_token,'') FROM claw_im_users WHERE user_id=$1`,
+		wantUserID).Scan(&after); err != nil {
+		t.Fatalf("read token: %v", err)
+	}
+	if after != storedToken {
+		t.Fatalf("stored token changed: %q -> %q", storedToken, after)
+	}
+
+	// 不传 displayName 的重复 init 不能抹掉刚更新的昵称，token 仍复用。
+	env2 := testutil.Call(t, h.ClawAppInitSession,
+		clawAppInitRequest(appID, secret, map[string]string{"externalUserId": "  " + externalID + "  "})).
+		Want(http.StatusOK)
+	var out2 clawAppInitEnvelope
+	env2.JSON(&out2)
+	if out2.Data.Token != storedToken || out2.Data.Nickname != displayName || out2.Data.Created {
+		t.Fatalf("repeat init = %+v, want stored token/nickname and created=false", out2.Data)
+	}
+}
+
+// 库内 token 为空才 mint；mint 一次后回写，后续 init 复用且不再请求融云。
+func TestClawAppInitSessionMintsOnlyWhenTokenMissing(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("handler test fixture not initialised (database unavailable)")
+	}
+	h := *testHandler
+	fake := startFakeRongCloud(t, "tok-fresh-minted")
+	wireTestRongCloudInstall(t, &h, "test-rong-key", "test-rong-secret")
+	appID := "test-claw-mint"
+	secret := clawAppTestSecret
+	seedClawAppClient(t, appID, secret, "active", 0)
+	externalID := "ext-mint-" + time.Now().Format("150405.000000000")
+	cleanupClawAppIdentity(t, appID, externalID)
+
+	first := testutil.Call(t, h.ClawAppInitSession,
+		clawAppInitRequest(appID, secret, map[string]string{
+			"externalUserId": externalID,
+			"displayName":    "小英",
+			"avatarUrl":      "https://example.test/a.png",
+		})).Want(http.StatusOK)
+	var firstOut clawAppInitEnvelope
+	first.JSON(&firstOut)
+	if firstOut.Code != 200 || firstOut.Message != "ok" {
+		t.Fatalf("first envelope = %+v", firstOut)
+	}
+	wantUserID := clawAppUserID(appID, externalID)
+	if firstOut.Data.UserID != wantUserID || firstOut.Data.Token != "tok-fresh-minted" || !firstOut.Data.Created {
+		t.Fatalf("first data = %+v", firstOut.Data)
+	}
+	if firstOut.Data.Nickname != "小英" || firstOut.Data.PortraitURI != "https://example.test/a.png" {
+		t.Fatalf("first profile = %+v", firstOut.Data)
+	}
+	if got := fake.callCount(); got != 1 {
+		t.Fatalf("rongcloud mint calls = %d, want 1", got)
+	}
+	if fake.lastFormValue("userId") != wantUserID {
+		t.Fatalf("mint userId = %q, want %q", fake.lastFormValue("userId"), wantUserID)
+	}
+	if fake.lastFormValue("name") != "小英" || fake.lastFormValue("portraitUri") != "https://example.test/a.png" {
+		t.Fatalf("mint form name=%q portrait=%q", fake.lastFormValue("name"), fake.lastFormValue("portraitUri"))
+	}
+
+	second := testutil.Call(t, h.ClawAppInitSession,
+		clawAppInitRequest(appID, secret, map[string]string{"externalUserId": externalID})).
+		Want(http.StatusOK)
+	var secondOut clawAppInitEnvelope
+	second.JSON(&secondOut)
+	if secondOut.Data.Token != "tok-fresh-minted" || secondOut.Data.Created {
+		t.Fatalf("second data = %+v, want reused token and created=false", secondOut.Data)
+	}
+	if got := fake.callCount(); got != 1 {
+		t.Fatalf("repeat init re-minted: rongcloud calls = %d, want 1", got)
+	}
+	var stored string
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT COALESCE(rongcloud_token,'') FROM claw_im_users WHERE user_id=$1`, wantUserID).Scan(&stored); err != nil {
+		t.Fatalf("read stored token: %v", err)
+	}
+	if stored != "tok-fresh-minted" {
+		t.Fatalf("stored token = %q, want tok-fresh-minted", stored)
+	}
+}
+
+func TestClawAppInitSessionValidationContract(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("handler test fixture not initialised (database unavailable)")
+	}
+	h := *testHandler
+	appID := "test-claw-params"
+	secret := clawAppTestSecret
+	seedClawAppClient(t, appID, secret, "active", 0)
+	tooLongExt := strings.Repeat("x", 201)
+	cleanupClawAppIdentity(t, appID, tooLongExt)
+	displayNameExt := "ext-bad-displayname-" + time.Now().Format("150405.000000000")
+	cleanupClawAppIdentity(t, appID, displayNameExt)
+
+	cases := []struct {
+		name     string
+		body     any
+		wantMsg  string
+		external string
+	}{
+		{name: "malformed json", body: `{`, wantMsg: "请求参数错误"},
+		{name: "empty body", body: ``, wantMsg: "请求参数错误"},
+		{name: "missing externalUserId", body: `{}`, wantMsg: "externalUserId 不能为空且不超过 200 字符"},
+		{name: "blank externalUserId", body: map[string]string{"externalUserId": "   "}, wantMsg: "externalUserId 不能为空且不超过 200 字符"},
+		{name: "externalUserId over 200 bytes", body: map[string]string{"externalUserId": tooLongExt}, wantMsg: "externalUserId 不能为空且不超过 200 字符", external: tooLongExt},
+		{name: "displayName over 64 runes", body: map[string]string{"externalUserId": displayNameExt, "displayName": strings.Repeat("字", 65)}, wantMsg: "displayName 不超过 64 字", external: displayNameExt},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := testutil.Call(t, h.ClawAppInitSession, clawAppInitRequest(appID, secret, tc.body)).Want(http.StatusBadRequest)
+			body := resp.Map()
+			if got, _ := body["code"].(float64); got != 400 {
+				t.Fatalf("envelope code = %v, want 400; body=%s", body["code"], resp.Text())
+			}
+			if got, _ := body["message"].(string); got != tc.wantMsg {
+				t.Fatalf("message = %q, want %q", got, tc.wantMsg)
+			}
+			if tc.external != "" {
+				n := dbfx.Count(t, `SELECT count(*) FROM claw_app_identities WHERE app_id=$1 AND external_user_id=$2`, appID, tc.external)
+				if n != 0 {
+					t.Fatalf("invalid request created %d identity rows", n)
+				}
+			}
+		})
+	}
+}
+
+func TestClawAppInitSessionAuthContract(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("handler test fixture not initialised (database unavailable)")
+	}
+	h := *testHandler
+	appID := "test-claw-auth"
+	disabledAppID := "test-claw-disabled"
+	secret := clawAppTestSecret
+	seedClawAppClient(t, appID, secret, "active", 0)
+	seedClawAppClient(t, disabledAppID, secret, "disabled", 0)
+	externalID := "ext-should-not-exist-" + time.Now().Format("150405.000000000")
+	cleanupClawAppIdentity(t, appID, externalID)
+	cleanupClawAppIdentity(t, disabledAppID, externalID)
+
+	req := func(app, sec string) *http.Request {
+		return clawAppInitRequest(app, sec, map[string]string{"externalUserId": externalID})
+	}
+
+	t.Run("missing headers 401", func(t *testing.T) {
+		r := testutil.Call(t, h.ClawAppInitSession,
+			testutil.JSONRequest(http.MethodPost, "/api/claw/app/session/init", map[string]string{"externalUserId": externalID})).
+			Want(http.StatusUnauthorized)
+		if got := r.Header().Get("WWW-Authenticate"); got != `X-App-Id realm="agentsbb"` {
+			t.Fatalf("WWW-Authenticate = %q", got)
+		}
+		body := r.Map()
+		if code, _ := body["code"].(float64); code != 401 || body["message"] != "应用凭据无效" {
+			t.Fatalf("envelope = %v", body)
+		}
+	})
+
+	t.Run("unknown app 401", func(t *testing.T) {
+		r := testutil.Call(t, h.ClawAppInitSession, req("nosuchapp", "whatever")).Want(http.StatusUnauthorized)
+		if got := r.Header().Get("WWW-Authenticate"); got != `X-App-Id realm="agentsbb"` {
+			t.Fatalf("WWW-Authenticate = %q", got)
+		}
+		if body := r.Map(); body["code"] != float64(401) || body["message"] != "应用凭据无效" {
+			t.Fatalf("envelope = %v", body)
+		}
+	})
+
+	t.Run("malformed app id 401", func(t *testing.T) {
+		r := testutil.Call(t, h.ClawAppInitSession, req("BadApp", secret)).Want(http.StatusUnauthorized)
+		if body := r.Map(); body["message"] != "应用凭据无效" {
+			t.Fatalf("envelope = %v", body)
+		}
+	})
+
+	t.Run("wrong secret 401", func(t *testing.T) {
+		r := testutil.Call(t, h.ClawAppInitSession, req(appID, "wrong-secret")).Want(http.StatusUnauthorized)
+		if body := r.Map(); body["message"] != "应用凭据无效" {
+			t.Fatalf("envelope = %v", body)
+		}
+	})
+
+	t.Run("disabled app 403 even with wrong secret", func(t *testing.T) {
+		r := testutil.Call(t, h.ClawAppInitSession, req(disabledAppID, "wrong-secret")).Want(http.StatusForbidden)
+		if got := r.Header().Get("WWW-Authenticate"); got != "" {
+			t.Fatalf("disabled app must not send WWW-Authenticate, got %q", got)
+		}
+		body := r.Map()
+		if body["code"] != float64(403) || body["message"] != "应用凭据已停用" {
+			t.Fatalf("envelope = %v", body)
+		}
+	})
+
+	for _, id := range []string{appID, disabledAppID} {
+		if n := dbfx.Count(t, `SELECT count(*) FROM claw_app_identities WHERE app_id=$1 AND external_user_id=$2`, id, externalID); n != 0 {
+			t.Fatalf("rejected auth created %d identities for app %s", n, id)
+		}
+	}
+}
+
+func TestClawAppInitSessionRateLimitContract(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("handler test fixture not initialised (database unavailable)")
+	}
+	h := *testHandler
+	appID := "test-claw-rate"
+	secret := clawAppTestSecret
+	seedClawAppClient(t, appID, secret, "active", 1)
+	fixed := time.Unix(1_700_000_000, 0)
+	limiter := newClawAppRateLimiter()
+	limiter.now = func() time.Time { return fixed }
+	h.ClawAppLimiter = limiter
+
+	// 限流在解析 body 之前扣令牌，所以第一条非法 body 请求也会消耗每分钟额度。
+	testutil.Call(t, h.ClawAppInitSession, clawAppInitRequest(appID, secret, `{`)).Want(http.StatusBadRequest)
+
+	limited := testutil.Call(t, h.ClawAppInitSession,
+		clawAppInitRequest(appID, secret, map[string]string{"externalUserId": "never-reached"})).
+		Want(http.StatusTooManyRequests)
+	if got := limited.Header().Get("Retry-After"); got != "60" {
+		t.Fatalf("Retry-After = %q, want 60", got)
+	}
+	body := limited.Map()
+	if body["code"] != float64(429) || body["message"] != "应用调用过于频繁，请稍后重试" {
+		t.Fatalf("envelope = %v", body)
+	}
+
+	// 另一个应用有独立桶，不会被动 429。
+	unlimitedApp := "test-claw-rate-zero"
+	seedClawAppClient(t, unlimitedApp, secret, "active", 0)
+	testutil.Call(t, h.ClawAppInitSession, clawAppInitRequest(unlimitedApp, secret, `{`)).Want(http.StatusBadRequest)
+	testutil.Call(t, h.ClawAppInitSession, clawAppInitRequest(unlimitedApp, secret, `{`)).Want(http.StatusBadRequest)
+}
+
+// 同一 externalUserId 并发 init：必须收敛到同一个账号与同一条映射，且返回同一
+// token。并发首建时 created 不保证只有一方为 true，契约不依赖它做唯一性判断。
+func TestClawAppInitSessionConcurrentIdempotency(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("handler test fixture not initialised (database unavailable)")
+	}
+	h := *testHandler
+	startFakeRongCloud(t, "tok-concurrent")
+	wireTestRongCloudInstall(t, &h, "test-rong-key", "test-rong-secret")
+	appID := "test-claw-concurrent"
+	secret := clawAppTestSecret
+	seedClawAppClient(t, appID, secret, "active", 0)
+	externalID := "ext-concurrent-" + time.Now().Format("150405.000000000")
+	cleanupClawAppIdentity(t, appID, externalID)
+
+	const n = 6
+	start := make(chan struct{})
+	type outcome struct {
+		status int
+		body   string
+	}
+	results := make(chan outcome, n)
+	var wg sync.WaitGroup
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			req := clawAppInitRequest(appID, secret, map[string]string{"externalUserId": externalID}).WithContext(ctx)
+			rec := httptest.NewRecorder()
+			h.ClawAppInitSession(rec, req)
+			results <- outcome{status: rec.Code, body: rec.Body.String()}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+
+	wantUserID := clawAppUserID(appID, externalID)
+	for r := range results {
+		if r.status != http.StatusOK {
+			t.Fatalf("concurrent init status = %d, body=%s", r.status, r.body)
+		}
+		var env clawAppInitEnvelope
+		if err := json.Unmarshal([]byte(r.body), &env); err != nil {
+			t.Fatalf("decode concurrent response: %v body=%s", err, r.body)
+		}
+		if env.Data.UserID != wantUserID || env.Data.Token != "tok-concurrent" {
+			t.Fatalf("concurrent response = %+v, want userId=%q token=tok-concurrent", env.Data, wantUserID)
+		}
+	}
+	if got := dbfx.Count(t, `SELECT count(*) FROM claw_app_identities WHERE app_id=$1 AND external_user_id=$2`, appID, externalID); got != 1 {
+		t.Fatalf("identity rows = %d, want 1", got)
+	}
+	if got := dbfx.Count(t, `SELECT count(*) FROM claw_im_users WHERE user_id=$1`, wantUserID); got != 1 {
+		t.Fatalf("claw_im_users rows = %d, want 1", got)
+	}
+}
+
+func TestClawAppWebLoginTicketRejectsDisabledUser(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("handler test fixture not initialised (database unavailable)")
+	}
+	h := *testHandler
+	appID := "test-claw-ticket"
+	secret := clawAppTestSecret
+	seedClawAppClient(t, appID, secret, "active", 0)
+	externalID := "ext-ticket-disabled-" + time.Now().Format("150405.000000000")
+	cleanupClawAppIdentity(t, appID, externalID)
+	ctx := context.Background()
+	if _, err := h.clawAppEnsureUser(ctx, appID, externalID, "", ""); err != nil {
+		t.Fatalf("seed ensure user: %v", err)
+	}
+	dbfx.Exec(t, `UPDATE claw_im_users SET status='disabled' WHERE user_id=$1`, clawAppUserID(appID, externalID))
+
+	resp := testutil.Call(t, h.ClawAppWebLoginTicket,
+		testutil.WithHeaders(
+			testutil.JSONRequest(http.MethodPost, "/api/claw/app/web-login-ticket", map[string]string{"externalUserId": externalID}),
+			"X-App-Id", appID, "X-App-Secret", secret,
+		)).Want(http.StatusForbidden)
+	body := resp.Map()
+	if body["code"] != float64(403) || body["message"] != "账号已被禁用" {
+		t.Fatalf("envelope = %v", body)
 	}
 }
