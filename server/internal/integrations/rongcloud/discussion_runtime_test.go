@@ -41,6 +41,7 @@ func setupDiscussionFixture(t *testing.T) *discussionFixture {
 	}
 	t.Cleanup(pool.Close)
 	queries := db.New(pool)
+	ensureRongCloudInstallation(t, pool)
 	wsID := seedWorkspaceRow(t, pool)
 
 	// claw 真人 owner：直接插 claw_im_users（注册链路融云 id = user_id）

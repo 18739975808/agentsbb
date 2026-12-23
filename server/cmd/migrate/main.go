@@ -155,6 +155,22 @@ var pgTrgmOperatorClass = extensionOperatorClass{
 // they are still pending: a fresh self-hosted install, which is exactly where an
 // interrupted build would otherwise leave a permanently unusable index.
 var concurrentIndexCleanups = map[string]string{
+	// RongCloud integration indexes (migrations 565-576, 578, 579, 581).
+	"565_rongcloud_user_workspace_idx":                          "idx_rongcloud_user_workspace",
+	"566_rongcloud_node_workspace_idx":                          "idx_rongcloud_node_workspace",
+	"567_rongcloud_node_owner_idx":                              "idx_rongcloud_node_owner",
+	"568_rongcloud_chatroom_workspace_idx":                      "idx_rongcloud_chatroom_workspace",
+	"569_rongcloud_chatroom_owner_idx":                          "idx_rongcloud_chatroom_owner",
+	"570_rongcloud_chatroom_member_chatroom_idx":                "idx_rongcloud_chatroom_member_chatroom",
+	"571_rongcloud_chatroom_member_node_idx":                    "idx_rongcloud_chatroom_member_node",
+	"572_rongcloud_device_workspace_idx":                        "idx_rongcloud_device_workspace",
+	"573_rongcloud_device_owner_idx":                            "idx_rongcloud_device_owner",
+	"574_rongcloud_device_node_idx":                             "idx_rongcloud_device_node",
+	"575_rongcloud_pairing_session_status_idx":                  "idx_rongcloud_pairing_session_status",
+	"576_rongcloud_node_model_catalog_node_idx":                 "idx_rongcloud_node_model_catalog_node",
+	"578_rongcloud_discussion_event_chatroom_idx":               "idx_rongcloud_discussion_event_chatroom",
+	"579_rongcloud_discussion_event_workspace_idx":              "idx_rongcloud_discussion_event_workspace",
+	"581_usage_doc_workspace_slug_idx":                          "usage_doc_workspace_slug_idx",
 	"563_search_index_change_changed_at_index":                  "idx_search_index_change_changed_at",
 	"562_search_index_change_workspace_index":                   "idx_search_index_change_workspace_xid",
 	"552_agent_task_history_page_index":                         "idx_agent_task_queue_history_page",

@@ -58,6 +58,7 @@ func setupSetupFixture(t *testing.T) *setupFixture {
 	}
 	t.Cleanup(pool.Close)
 	queries := db.New(pool)
+	ensureRongCloudInstallation(t, pool)
 	wsID := seedWorkspaceRow(t, pool)
 
 	// claw 真人 owner（注册链路融云 id = user_id，不写镜像，resolveActor 兜底补建）
@@ -874,7 +875,7 @@ func TestParseSetupConfirmRoles(t *testing.T) {
 	// 限长必须按字符计：以前 len(string) 是字节数，80「字」的名字实际只容
 	// 26 个汉字，中文角色名/设定一长就被整单拒绝（用户看到的是笼统 400）。
 	t.Run("中文长名字/长提示词按字符放行（不再被字节数误杀）", func(t *testing.T) {
-		longName := strings.Repeat("框", 40)   // 40 字 = 120 字节
+		longName := strings.Repeat("框", 40)      // 40 字 = 120 字节
 		longPrompt := strings.Repeat("设定", 3000) // 3000 字 = 18000 字节
 		roles, rErr := parseSetupConfirmRoles(CommandContent{Params: map[string]interface{}{
 			"roles": []interface{}{

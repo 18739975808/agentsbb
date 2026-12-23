@@ -143,12 +143,12 @@ func TestGroupRelaySingleSpeakerRunsOneRound(t *testing.T) {
 		oneSpeaker(), "你好", "rc_user", defaultGroupRelayRounds, false); !started || queued {
 		t.Fatalf("relay should start: started=%v queued=%v", started, queued)
 	}
-	if s := relaySessionState(hub, groupID); s == nil || s.totalRounds != 1 {
+	if s := relaySessionState(hub, groupID); !s.exists || s.totalRounds != 1 {
 		t.Fatalf("单智能体会话 totalRounds 应为 1, got %+v", s)
 	}
 	acceptFrom(t, hub, groupID, "rc_only", "唯一一轮的回答")
 	waitUntil(t, "session ends after the single round", func() bool {
-		return relaySessionState(hub, groupID) == nil
+		return !relaySessionState(hub, groupID).exists
 	})
 	privates, group := rec.snapshot()
 	if len(privates) != 1 {

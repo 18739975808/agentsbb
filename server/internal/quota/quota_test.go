@@ -6,6 +6,7 @@ import (
 	"os"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -201,6 +202,74 @@ func TestCheckConcurrentNoOversell(t *testing.T) {
 	for qErr := range blocked {
 		if qErr == nil {
 			t.Fatalf("concurrent check oversold quota")
+		}
+	}
+}
+
+// TestCheckConcurrentNoOversellTinyPool regression: Check must resolve limits
+// on its transaction connection. On a small pool (CI has MaxConns=4) opening a
+// second connection in Resolve deadlocks once concurrent checks hold every
+// connection; a MaxConns=1 pool makes that failure fast and deterministic.
+func TestCheckConcurrentNoOversellTinyPool(t *testing.T) {
+	dsn := os.Getenv("DATABASE_URL")
+	if dsn == "" {
+		dsn = "postgres://multica:multica@localhost:5432/multica?sslmode=disable"
+	}
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		t.Skipf("skipping: cannot parse dsn: %v", err)
+	}
+	cfg.MaxConns = 1
+	ctx := context.Background()
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Skipf("skipping: cannot build pool: %v", err)
+	}
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
+		t.Skipf("skipping: db unreachable: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	svc := New(pool)
+	userID := fmt.Sprintf("quota_tiny_%p", t)
+	groupID := "quota_tiny_group_" + userID
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO claw_im_users (user_id, username, nickname, password_hash, status)
+		VALUES ($1, $2, $3, 'x', 'active') ON CONFLICT DO NOTHING`,
+		userID, "owner-"+userID, "Quota Tiny"); err != nil {
+		t.Fatalf("seed claw user: %v", err)
+	}
+	t.Cleanup(func() {
+		cleanupCtx := context.Background()
+		_, _ = pool.Exec(cleanupCtx, "DELETE FROM rongcloud_group WHERE group_id=$1", groupID)
+		_, _ = pool.Exec(cleanupCtx, "DELETE FROM claw_im_user_quota WHERE user_id=$1", userID)
+		_, _ = pool.Exec(cleanupCtx, "DELETE FROM claw_im_users WHERE user_id=$1", userID)
+	})
+	one := 1
+	if err := svc.UpsertOverride(ctx, userID, OverrideLimits{GroupLimit: &one}, "adm-test"); err != nil {
+		t.Fatalf("upsert override: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO rongcloud_group (group_id, group_name, owner_id) VALUES ($1, 'g', $2)
+		ON CONFLICT (group_id) DO NOTHING`, groupID, userID); err != nil {
+		t.Fatalf("seed group: %v", err)
+	}
+	checkCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var wg sync.WaitGroup
+	results := make(chan *Error, 8)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results <- svc.Check(checkCtx, userID, KindGroup)
+		}()
+	}
+	wg.Wait()
+	close(results)
+	for qErr := range results {
+		if qErr == nil {
+			t.Fatalf("concurrent Check returned nil within %v (oversold or timed out)", 5*time.Second)
 		}
 	}
 }
