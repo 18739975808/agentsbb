@@ -132,10 +132,56 @@ func waitUntil(t *testing.T, what string, cond func() bool) {
 	t.Fatal("timeout waiting for: " + what)
 }
 
-func relaySessionState(hub *chatroomRelayHub, room string) *relaySession {
+type relayPendingSnapshot struct {
+	userText      string
+	requesterRCID string
+	totalRounds   int
+	contextRounds int
+	members       []relayMember
+	targeted      bool
+}
+
+type relaySessionSnapshot struct {
+	exists      bool
+	requestID   string
+	senderRCID  string
+	currentDone chan struct{}
+	totalRounds int
+	targeted    bool
+	pending     *relayPendingSnapshot
+}
+
+// relaySessionState copies the fields tests inspect while holding hub.mu, so
+// callers never read the live relaySession concurrently with pump's writes.
+func relaySessionState(hub *chatroomRelayHub, room string) relaySessionSnapshot {
 	hub.mu.Lock()
 	defer hub.mu.Unlock()
-	return hub.sessions[room]
+	live := hub.sessions[room]
+	if live == nil {
+		return relaySessionSnapshot{}
+	}
+	snap := relaySessionSnapshot{
+		exists:      true,
+		requestID:   live.requestID,
+		senderRCID:  live.senderRCID,
+		currentDone: live.currentDone,
+		totalRounds: live.totalRounds,
+		targeted:    live.targeted,
+	}
+	if live.pending != nil {
+		p := &relayPendingSnapshot{
+			userText:      live.pending.userText,
+			requesterRCID: live.pending.requesterRCID,
+			totalRounds:   live.pending.totalRounds,
+			contextRounds: live.pending.contextRounds,
+			targeted:      live.pending.targeted,
+		}
+		if live.pending.members != nil {
+			p.members = append([]relayMember(nil), live.pending.members...)
+		}
+		snap.pending = p
+	}
+	return snap
 }
 
 func TestRelayMembersFor_OrderAndFilter(t *testing.T) {
@@ -204,7 +250,7 @@ func TestRelayHub_SequentialDispatch(t *testing.T) {
 	// 首位成员被登记为当前轮。
 	waitUntil(t, "first member dispatched", func() bool {
 		s := relaySessionState(hub, "room1")
-		return s != nil && s.requestID != "" && s.senderRCID == "rc_a"
+		return s.exists && s.requestID != "" && s.senderRCID == "rc_a"
 	})
 	s := relaySessionState(hub, "room1")
 	reqID, done := s.requestID, s.currentDone
@@ -224,7 +270,7 @@ func TestRelayHub_SequentialDispatch(t *testing.T) {
 	var reqB string
 	waitUntil(t, "second member dispatched", func() bool {
 		s := relaySessionState(hub, "room1")
-		if s == nil || s.senderRCID != "rc_b" || s.requestID == "" {
+		if !s.exists || s.senderRCID != "rc_b" || s.requestID == "" {
 			return false
 		}
 		reqB = s.requestID
@@ -238,7 +284,7 @@ func TestRelayHub_SequentialDispatch(t *testing.T) {
 	}
 	// 全员发言结束 → 会话清理。
 	waitUntil(t, "session cleanup", func() bool {
-		return relaySessionState(hub, "room1") == nil
+		return !relaySessionState(hub, "room1").exists
 	})
 }
 
@@ -660,7 +706,7 @@ func TestGroupRelay_TwoRoundsAcrossMembers(t *testing.T) {
 	acceptFrom(t, hub, "g1", "rc_b", "B2")
 
 	waitUntil(t, "session cleanup", func() bool {
-		return relaySessionState(hub, "g1") == nil
+		return !relaySessionState(hub, "g1").exists
 	})
 
 	privates, group := rec.snapshot()
@@ -710,7 +756,7 @@ func TestGroupRelay_SingleRoundWhenConfiguredOne(t *testing.T) {
 	}
 	acceptFrom(t, hub, "g2", "rc_a", "only-once")
 	waitUntil(t, "session cleanup", func() bool {
-		return relaySessionState(hub, "g2") == nil
+		return !relaySessionState(hub, "g2").exists
 	})
 	privates, group := rec.snapshot()
 	if got := broadcastTexts(t, group); len(got) != 1 || got[0] != "only-once" {
@@ -733,7 +779,7 @@ func TestRelay_EmptyReplyStillVisible(t *testing.T) {
 	}
 	acceptFrom(t, hub, "g3", "rc_a", "")
 	waitUntil(t, "session cleanup", func() bool {
-		return relaySessionState(hub, "g3") == nil
+		return !relaySessionState(hub, "g3").exists
 	})
 	_, group := rec.snapshot()
 	got := broadcastTexts(t, group)
@@ -894,7 +940,7 @@ func TestRelay_EmptyReplyFeedsNextSpeakerButNotArchive(t *testing.T) {
 	acceptFrom(t, hub, "g4", "rc_a", "") // A 空手
 	acceptFrom(t, hub, "g4", "rc_b", "B1")
 	waitUntil(t, "session cleanup", func() bool {
-		return relaySessionState(hub, "g4") == nil
+		return !relaySessionState(hub, "g4").exists
 	})
 
 	privates, _ := rec.snapshot()
@@ -1038,7 +1084,7 @@ func TestRelayHub_QueuesMessageWhileBusy(t *testing.T) {
 		t.Fatalf("second StartOrQueue should queue, got started=%v queued=%v", started, queued)
 	}
 	s := relaySessionState(hub, "roomQ")
-	if s == nil || s.pending == nil || s.pending.userText != "第二句" {
+	if !s.exists || s.pending == nil || s.pending.userText != "第二句" {
 		t.Fatalf("pending should hold the queued text, got %+v", s)
 	}
 	// 再来一条：追加而不是覆盖。

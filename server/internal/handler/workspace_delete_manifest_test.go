@@ -54,32 +54,35 @@ var workspaceDeletionManifest = map[string]workspaceDeleteAction{
 	"chat_session":                    workspaceDelete,
 	// Admin RBAC / IM user mirror have no workspace_id: they are installation-wide,
 	// not workspace-owned, so teardown must leave them alone.
-	"claw_admin_audit_logs":              workspaceDeleteKeep,
-	"claw_admin_roles":                   workspaceDeleteKeep,
-	"claw_admin_users":                   workspaceDeleteKeep,
+	"claw_admin_audit_logs":       workspaceDeleteKeep,
+	"claw_admin_ops_chat_history": workspaceDeleteKeep, // installation-wide admin ops history (613), no workspace_id
+	"claw_admin_roles":            workspaceDeleteKeep,
+	"claw_admin_users":            workspaceDeleteKeep,
+	"claw_app_clients":            workspaceDeleteKeep, // installation-wide external app credentials (614), no workspace_id
+	"claw_app_identities":         workspaceDeleteKeep, // installation-wide external identity mapping (614), no workspace_id
 	// 配额体系（讨论组引导式创建）：套餐与按用户覆盖都是 installation 级
 	// （挂在 claw_im_users，无 workspace_id），workspace 拆除不得触碰。
-	"claw_im_plan":                       workspaceDeleteKeep,
-	"claw_im_user_quota":                 workspaceDeleteKeep,
-	"claw_im_users":                      workspaceDeleteKeep,
+	"claw_im_plan":       workspaceDeleteKeep,
+	"claw_im_user_quota": workspaceDeleteKeep,
+	"claw_im_users":      workspaceDeleteKeep,
 	// 龙虾档案（599）：同样挂在 claw_im_users.user_id 上、没有 workspace_id，
 	// 属于 installation 级用户数据。
-	"claw_lobster":                       workspaceDeleteKeep,
+	"claw_lobster": workspaceDeleteKeep,
 	// 「加 AI 节点为好友」的审批表（603）与 Web 扫码登录票据表（604）：
 	// 两者都以融云 user id / 一次性票据为主键，没有 workspace_id，
 	// 属于 installation 级状态。workspace 拆除不得触碰（否则删一个工作区
 	// 会把全站待审批的节点申请清空）。
-	"im_friend_request":                  workspaceDeleteKeep,
-	"im_web_login_sessions":              workspaceDeleteKeep,
+	"im_friend_request":     workspaceDeleteKeep,
+	"im_web_login_sessions": workspaceDeleteKeep,
 	// 融云会话号映射（605）：旧 Python 的同名表，唯一键是 (target_id,
 	// conversation_type)，没有 workspace_id，全站共用一份副本。删掉某个工作区
 	// 只会让其它工作区的会话号缓存失效，所以归 installation 级。
-	"im_conversations":                   workspaceDeleteKeep,
+	"im_conversations": workspaceDeleteKeep,
 	// 联系人备注（608）：主键是 (owner_user_id, target_user_id)，owner 是
 	// claw_im_users.user_id，全表没有 workspace_id —— 与 im_conversations 同理，
 	// 属 installation 级用户偏好。workspace 拆除不得触碰：删一个工作区不该清掉
 	// 用户对整本通讯录的私有标注（该表也刻意零外键，见 608 up 的说明）。
-	"im_contact_remark":                  workspaceDeleteKeep,
+	"im_contact_remark": workspaceDeleteKeep,
 	// 通讯录分组（606）：im_contact_group 按 user_id 归属、im_contact_group_member
 	// 是 (user_id, node_id) 的成员行，两表都没有 workspace_id —— 与
 	// im_contact_remark 同理属 installation 级用户数据。workspace 拆除不得触碰：
@@ -170,6 +173,7 @@ var workspaceDeletionManifest = map[string]workspaceDeleteAction{
 	"rongcloud_group":                     workspaceDeleteKeep,
 	"rongcloud_group_member":              workspaceDeleteKeep,
 	"rongcloud_node":                      workspaceDelete,
+	"rongcloud_node_agent_cli":            workspaceDelete, // node-scoped child (612); removed by rongcloud_node FK cascade
 	"rongcloud_node_control":              workspaceDelete,
 	"rongcloud_node_model_catalog":        workspaceDelete,
 	"rongcloud_node_request":              workspaceDelete,

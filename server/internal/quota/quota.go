@@ -104,15 +104,23 @@ func New(pool *pgxpool.Pool) *Service {
 
 // Resolve 解析用户的最终生效上限：按用户覆盖 > 套餐 > 内置默认。
 func (s *Service) Resolve(ctx context.Context, userID string) (Limits, error) {
+	if s.pool == nil {
+		return s.resolve(ctx, nil, userID)
+	}
+	return s.resolve(ctx, db.New(s.pool), userID)
+}
+
+// resolve 在给定查询器上解析上限。Check 传入事务绑定的 queries，避免在已持有
+// 事务连接时再向连接池申请第二条连接（小连接池并发下会自锁）。
+func (s *Service) resolve(ctx context.Context, queries *db.Queries, userID string) (Limits, error) {
 	limits := Limits{
 		DiscussionLimit: DefaultDiscussionLimit,
 		GroupLimit:      DefaultGroupLimit,
 		ChatroomLimit:   DefaultChatroomLimit,
 	}
-	if s.pool == nil || userID == "" {
+	if queries == nil || userID == "" {
 		return limits, nil
 	}
-	queries := db.New(s.pool)
 	// 套餐层：用户 plan_id 指向的套餐，缺省落默认套餐；套餐行缺失/停用回落内置默认。
 	plan := db.ClawImPlan{}
 	planFound := false
@@ -244,7 +252,7 @@ func (s *Service) Check(ctx context.Context, userID string, kind Kind) *Error {
 	if err := queries.AdvisoryLockClawIMUserQuota(ctx, userID); err != nil {
 		return nil
 	}
-	limits, err := s.Resolve(ctx, userID)
+	limits, err := s.resolve(ctx, queries, userID)
 	if err != nil {
 		return nil
 	}

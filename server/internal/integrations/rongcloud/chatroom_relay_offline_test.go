@@ -112,8 +112,12 @@ func TestRelayHub_SkipsOfflineMemberImmediately(t *testing.T) {
 	// 离线的那位不该收到 your_turn：必须直接轮到在线的这位。
 	var reqOn string
 	waitUntil(t, "online member dispatched after offline skip", func() bool {
+		_, privates, _ := rec.snapshot()
+		if len(privates) != 1 || privates[0]["toUserId"] != "rc_on" {
+			return false
+		}
 		s := relaySessionState(hub, "room-off")
-		if s == nil || s.senderRCID != "rc_on" || s.requestID == "" {
+		if !s.exists || s.senderRCID != "rc_on" || s.requestID == "" {
 			return false
 		}
 		reqOn = s.requestID
@@ -138,7 +142,7 @@ func TestRelayHub_SkipsOfflineMemberImmediately(t *testing.T) {
 	if !hub.AcceptResponse(context.Background(), "rc_on", reqOn, "answer", false, "") {
 		t.Fatal("online response should be accepted")
 	}
-	waitUntil(t, "session cleanup", func() bool { return relaySessionState(hub, "room-off") == nil })
+	waitUntil(t, "session cleanup", func() bool { return !relaySessionState(hub, "room-off").exists })
 }
 
 // TestRelayHub_OfflineTargetedNote 覆盖定向（@）场景：被 @ 的人离线时，占位文案
@@ -152,7 +156,7 @@ func TestRelayHub_OfflineTargetedNote(t *testing.T) {
 	if !started {
 		t.Fatal("targeted relay should start")
 	}
-	waitUntil(t, "session cleanup", func() bool { return relaySessionState(hub, "room-at") == nil })
+	waitUntil(t, "session cleanup", func() bool { return !relaySessionState(hub, "room-at").exists })
 	_, privates, chatroom := rec.snapshot()
 	if len(privates) != 0 {
 		t.Fatalf("offline targeted member must not be dispatched, got %d", len(privates))
@@ -178,8 +182,12 @@ func TestRelayHub_UnknownPresenceStillDispatches(t *testing.T) {
 	}
 	var reqA string
 	waitUntil(t, "first member dispatched despite unknown presence", func() bool {
+		_, privates, _ := rec.snapshot()
+		if len(privates) != 1 || privates[0]["toUserId"] != "rc_a" {
+			return false
+		}
 		s := relaySessionState(hub, "room-unknown")
-		if s == nil || s.senderRCID != "rc_a" || s.requestID == "" {
+		if !s.exists || s.senderRCID != "rc_a" || s.requestID == "" {
 			return false
 		}
 		reqA = s.requestID
@@ -189,8 +197,12 @@ func TestRelayHub_UnknownPresenceStillDispatches(t *testing.T) {
 		t.Fatal("response should be accepted")
 	}
 	waitUntil(t, "second member dispatched", func() bool {
+		_, privates, _ := rec.snapshot()
+		if len(privates) != 2 || privates[1]["toUserId"] != "rc_b" {
+			return false
+		}
 		s := relaySessionState(hub, "room-unknown")
-		return s != nil && s.senderRCID == "rc_b" && s.requestID != ""
+		return s.exists && s.senderRCID == "rc_b" && s.requestID != ""
 	})
 	_, privates, chatroom := rec.snapshot()
 	if len(privates) != 2 {
